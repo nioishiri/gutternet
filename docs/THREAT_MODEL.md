@@ -1,6 +1,6 @@
 # GutterNet threat model
 
-Status: pre-alpha, unaudited. This document describes the security goals of the GutterNet v1 design, the adversaries it considers, and the limits it does not overcome. The protocol is a working draft ([`PROTOCOL.md`](PROTOCOL.md)); core crates and the OpenTUI client exist with tests for the protocol, relay, vault and Tor layers, while vault persistence wiring, persistent pins, app tests and release packaging are still pending. Where this document states a behavior, verify it against the code before release.
+Status: pre-alpha, unaudited. This document describes the security goals of the GutterNet v1 design, the adversaries it considers, and the limits it does not overcome. The protocol is a working draft ([`PROTOCOL.md`](PROTOCOL.md)); core crates and the OpenTUI client exist with tests for the protocol, relay, vault and Tor layers, while vault persistence wiring, persistent pins, automated UI/E2E tests and release packaging are still pending. Where this document states a behavior, verify it against the code before release.
 
 GutterNet is a metadata-minimizing peer-to-peer messenger over Tor, not an anonymity guarantee. Using it does not make you anonymous.
 
