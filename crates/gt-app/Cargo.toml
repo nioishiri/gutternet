@@ -1,0 +1,32 @@
+[package]
+name = "gt-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "GutterNet terminal client built with OpenTUI (Rust)"
+
+[[bin]]
+name = "gutternet"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+clap.workspace = true
+gt-core = { path = "../gt-core" }
+gt-relay = { path = "../gt-relay" }
+gt-tor = { path = "../gt-tor" }
+opentui = { version = "=0.9.19", features = ["tokio"] }
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "net", "time"] }
