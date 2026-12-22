@@ -75,7 +75,7 @@ docs/         PROTOCOL.md, ARCHITECTURE.md, THREAT_MODEL.md, ROADMAP.md, DEPLOYM
 deploy/       systemd unit + torrc snippet + relay deployment steps
 scripts/      fetch-opentui.sh
 .cargo/       sets OPENTUI_LIB_DIR=vendor/opentui-native
-.github/      CI workflow (present locally; remote push needs workflow scope — issue #7)
+.github/      CI workflow (fmt, clippy, tests on Linux x64)
 ```
 
 ## Task routing — read only what you need
@@ -140,10 +140,10 @@ instead of reading them whole. For large files, `rg` for the symbol first.
   onion-to-onion E2E has not been verified there. `gt-tor` control operations were
   verified against a live tor process; local `--local` E2E was verified via tmux.
 - No offline store-and-forward, files, groups, multi-device, PQ, Tor client auth, or bridges UI.
-- No automated UI tests or Tor E2E in CI; `gt-app` has a few unit tests. CI workflow
-  exists locally but is not pushed (GitHub MCP token lacks workflow scope — issue #7).
+- No automated UI tests or Tor E2E in CI; `gt-app` has a few unit tests. CI runs
+  fmt, clippy and the default test suite on GitHub Actions.
 - Open GitHub tasks: #1 public relay/VPS + DEFAULT_RELAY, #2 wire vault, #3 real Tor E2E
-  and bridges, #4 out-of-box packaging, #5 offline mailbox + ratchet, #6 tests/l10n/UX, #7 CI.
+  and bridges, #4 out-of-box packaging, #5 offline mailbox + ratchet, #6 tests/l10n/UX.
 
 ## Change checklist
 
