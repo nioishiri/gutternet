@@ -1,0 +1,22 @@
+[package]
+name = "gt-relay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Untrusted onion-only rendezvous relay and client for GutterNet"
+
+[[bin]]
+name = "gutternet-relay"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "net", "time"] }
