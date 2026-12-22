@@ -1,6 +1,6 @@
 # Contributing to GutterNet
 
-GutterNet is pre-alpha, unaudited research software. The protocol and internal APIs are still changing. Core protocol, vault, relay and Tor crates exist with tests, as does the OpenTUI client; vault wiring, app tests and release packaging are still being built. Contributions are welcome, but expect review to focus first on correctness, security assumptions and documentation of limits rather than on new features.
+GutterNet is pre-alpha, unaudited research software. The protocol and internal APIs are still changing. Core protocol, vault, relay and Tor crates exist with tests, as does the OpenTUI client; vault wiring, automated UI/E2E tests and release packaging are still being built. Contributions are welcome, but expect review to focus first on correctness, security assumptions and documentation of limits rather than on new features.
 
 By participating, you agree that your contributions are licensed under AGPL-3.0-or-later (see [`LICENSE`](LICENSE)) and that you will follow the [Code of Conduct expectations](#code-of-conduct-expectations) below.
 
@@ -67,7 +67,7 @@ cargo test -p gt-tor --test real_tor -- --ignored
 
 Default unit tests should be fast, offline and hermetic. Tests that spawn `tor`, open real network connections, or take noticeable time must be opt-in (for example `#[ignore]` or an environment variable) and documented. See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the current test layers (protocol vectors, relay integration, vault tamper tests, Tor mock/real tests, app loopback mode).
 
-When adding protocol messages or crypto derivations, include fixed test vectors where the input is deterministic, plus negative tests (tampered frame, wrong role, oversized/truncated length, mismatched identity key, changed key rejection, wrong token). Tests must not require internet access or a real Tor binary to pass by default. `gt-app` currently has no automated tests; backend/UI tests using the loopback `--local` transport would be a valuable contribution, and any new persistence code needs vault round-trip/tamper tests.
+When adding protocol messages or crypto derivations, include fixed test vectors where the input is deterministic, plus negative tests (tampered frame, wrong role, oversized/truncated length, mismatched identity key, changed key rejection, wrong token). Tests must not require internet access or a real Tor binary to pass by default. `gt-app` currently has only a few unit tests (relay/invite parsing, token comparison); automated UI and loopback `--local` end-to-end tests would be a valuable contribution, and any new persistence code needs vault round-trip/tamper tests.
 
 ## DCO and pull requests
 
