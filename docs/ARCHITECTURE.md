@@ -1,6 +1,6 @@
 # GutterNet architecture
 
-Status: pre-alpha, unaudited. This document describes the intended architecture of GutterNet v1 and how the crates fit together. The protocol is a working draft ([`PROTOCOL.md`](PROTOCOL.md)). The core crates and the OpenTUI client now exist in the tree, with tests for the protocol, relay, vault and Tor layers; wiring the vault into the client, app tests and release packaging are still pending. Verify behavior stated here against the code when integrating.
+Status: pre-alpha, unaudited. This document describes the intended architecture of GutterNet v1 and how the crates fit together. The protocol is a working draft ([`PROTOCOL.md`](PROTOCOL.md)). The core crates and the OpenTUI client now exist in the tree, with tests for the protocol, relay, vault and Tor layers; wiring the vault into the client, automated UI/E2E tests and release packaging are still pending. Verify behavior stated here against the code when integrating.
 
 ## 1. Overview
 
@@ -43,7 +43,7 @@ The relay path exists only for pairing in code-word mode. Invite mode never invo
 | `gt-tor` | library | `tokio`, `serde`, `base64`, `rand`, `tracing` | `SystemTor`: isolated C Tor child process with generated torrc, dedicated DataDirectory, loopback SOCKS5 and cookie-authenticated ControlPort; remote-DNS SOCKS5 client; onion service publish/unpublish (`ADD_ONION`/`DEL_ONION`); mock-SOCKS tests and an ignored real-Tor test. |
 | `gt-store` | library | `argon2 0.5.3`, `chacha20poly1305 0.10.1`, `zeroize`, `serde` | Encrypted vault container: Argon2id + XChaCha20-Poly1305 binary blob, atomic `0600` file writes, encrypted and plain JSON helpers, tamper/parameter tests. The app has not wired persistence/pins to it yet. |
 | `gt-relay` | library + binary `gutternet-relay` | `tokio`, `clap`, `serde`, `tracing`, `thiserror` — no crypto crates | Relay server (`RelayServer`, `RelayConfig`), room matching, verbatim forwarding, limits, and client helpers (`client_join`, `RelayConn`). The binary parses `--listen`, `--wait-timeout-secs`, `--max-rooms`. |
-| `gt-app` | binary `gutternet` | `opentui =0.9.19` (feature `tokio`), `gt-core`, `gt-tor`, `gt-relay`, `tokio`, `clap`, `tracing` (`gt-store` is not currently a dependency) | `main.rs` (clap CLI: `--relay`, `--local`, `--tor-bin`, `--data-dir`, `--bootstrap-timeout-secs`), `ui.rs` (OpenTUI screens), `model.rs` (UI commands/events and chat view state), `net.rs` (`Net`: Tor transport or loopback `--local` dev mode, `RelayTarget` parser), `backend.rs` (async backend: Tor bootstrap, relay pairing, invite flow, direct connection supervisor, SAS gate, in-memory outbox, key-change rejection, invite safety code). No app/UI tests yet; the vault crate is not yet used by the backend. |
+| `gt-app` | binary `gutternet` | `opentui =0.9.19` (feature `tokio`), `gt-core`, `gt-tor`, `gt-relay`, `tokio`, `clap`, `tracing` (`gt-store` is not currently a dependency) | `main.rs` (clap CLI: `--relay`, `--local`, `--tor-bin`, `--data-dir`, `--bootstrap-timeout-secs`), `ui.rs` (OpenTUI screens), `model.rs` (UI commands/events and chat view state), `net.rs` (`Net`: Tor transport or loopback `--local` dev mode, `RelayTarget` parser), `backend.rs` (async backend: Tor bootstrap, relay pairing, invite flow, direct connection supervisor, SAS gate, in-memory outbox, key-change rejection, invite safety code). Six unit tests cover relay/invite parsing and token comparison; UI and E2E tests are not automated yet. The vault crate is not yet used by the backend. |
 
 The relay crate deliberately does not depend on `gt-core` or any cryptographic crate. That separation is structural: the relay cannot accidentally parse or log plaintext it has no types for. Its log statements contain only generic error/lifecycle text, no slots, addresses or payloads.
 
@@ -145,7 +145,7 @@ What exists today:
 - **CI:** `.github/workflows/ci.yml` fetches the OpenTUI native library and runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace --all-targets` on Linux x64.
 - **App-level loopback mode:** `gt-app`'s `--local` flag switches `net::Net` from Tor to loopback TCP for two-instance development without the Tor network (no anonymity). It works for invite chats without a relay or with a loopback relay for code-word pairing; it is strictly a development mode.
 
-Still missing: app/UI tests, full two-instance end-to-end tests through real Tor in CI, vault/pin persistence integration tests in `gt-app`, and release artifact checks (bundled Tor, video-free OpenTUI, license notices).
+Still missing: automated UI/E2E tests, full two-instance end-to-end tests through real Tor in CI, vault/pin persistence integration tests in `gt-app`, and release artifact checks (bundled Tor, video-free OpenTUI, license notices).
 
 ## 10. Current status and open items
 
@@ -153,7 +153,7 @@ What exists in the repository today (pre-alpha):
 
 - Workspace manifest with pinned dependencies, `rust-toolchain.toml`, `.cargo/config.toml`, `LICENSE`, `scripts/fetch-opentui.sh`, CI workflow.
 - Implemented and tested crates: `gt-core`, `gt-store`, `gt-relay` (library + binary), `gt-tor`.
-- `gt-app`: `main.rs` CLI, `ui.rs` OpenTUI frontend, `model.rs`, `net.rs`, and `backend.rs`; it builds the `gutternet` client and has no automated tests yet.
+- `gt-app`: `main.rs` CLI, `ui.rs` OpenTUI frontend, `model.rs`, `net.rs`, and `backend.rs`; it builds the `gutternet` client and has six unit tests (relay/invite parsing, token comparison) but no automated UI or E2E tests yet.
 - Documentation: protocol draft, this file, threat model, roadmap, deployment plan, security policy, contributing guide, ADRs.
 
 Items to reconcile as the remaining code lands:
