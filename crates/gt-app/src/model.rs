@@ -1,0 +1,130 @@
+//! Types shared between the OpenTUI frontend and the asynchronous backend.
+
+use serde::{Deserialize, Serialize};
+
+/// Commands sent from the UI thread to the backend event loop.
+#[derive(Clone, Debug)]
+pub enum UiCommand {
+    /// Generate a new pairing code and wait on the rendezvous relay.
+    CreateCode,
+    /// Join an existing pairing code.
+    JoinCode(String),
+    /// Host a relay-less invite chat.
+    CreateInvite,
+    /// Import a `gutternet://invite/...` URI and dial the inviter.
+    ImportInvite(String),
+    /// Answer the SAS prompt for a pending pairing.
+    ConfirmSas { chat_id: String, accept: bool },
+    /// Queue a text message for a chat.
+    SendText { chat_id: String, body: String },
+    /// Stop all tasks and the managed Tor process.
+    Shutdown,
+}
+
+/// Events sent from the backend to the OpenTUI thread via `AppProxy`.
+#[derive(Clone, Debug)]
+pub enum BackendEvent {
+    Tor(TorView),
+    /// Full snapshot of all chats, in display order.
+    Chats(Vec<ChatView>),
+    Notice {
+        level: NoticeLevel,
+        text: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TorView {
+    Starting,
+    Bootstrapping { percent: u8, summary: String },
+    Ready { local: bool },
+    Failed(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeLevel {
+    Info,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChatMode {
+    /// Both peers enter a code; a rendezvous relay introduces them.
+    Code,
+    /// This peer hosts an onion service and shares an invite URI.
+    InviteHost,
+    /// This peer imported an invite URI and dials the host.
+    InviteGuest,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatPhase {
+    /// Generated/entered code, waiting for the second peer on the relay (or publishing the invite).
+    WaitingPeer,
+    /// PAKE and hello exchange succeeded; the SAS prompt is waiting for the user.
+    AwaitingSas,
+    /// Direct onion connection is being established.
+    Connecting,
+    /// Direct P2P channel is up.
+    Online,
+    /// Direct channel is temporarily down; outgoing messages are queued and retried.
+    Offline,
+    /// Chat task exited (cancelled, fatal error, or relay rejection).
+    Closed,
+}
+
+impl ChatPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            ChatPhase::WaitingPeer => "ожидание",
+            ChatPhase::AwaitingSas => "сверка кода",
+            ChatPhase::Connecting => "подключение",
+            ChatPhase::Online => "P2P онлайн",
+            ChatPhase::Offline => "не в сети",
+            ChatPhase::Closed => "закрыт",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeliveryStatus {
+    Queued,
+    Sent,
+    Delivered,
+}
+
+impl DeliveryStatus {
+    pub fn marker(self) -> &'static str {
+        match self {
+            DeliveryStatus::Queued => "…",
+            DeliveryStatus::Sent => "✓",
+            DeliveryStatus::Delivered => "✓✓",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MessageView {
+    pub id: String,
+    pub outgoing: bool,
+    pub body: String,
+    pub status: Option<DeliveryStatus>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ChatView {
+    pub id: String,
+    pub title: String,
+    pub mode: ChatMode,
+    pub phase: ChatPhase,
+    pub status_text: String,
+    /// Pairing code generated/entered for `ChatMode::Code` (secret; shown locally to the user).
+    pub code: Option<String>,
+    /// Invite URI for `ChatMode::InviteHost`.
+    pub invite: Option<String>,
+    /// Short authentication string to compare on first code pairing.
+    pub sas: Option<String>,
+    /// Optional extra safety code derived from the invite Noise handshake.
+    pub safety_code: Option<String>,
+    pub messages: Vec<MessageView>,
+}
