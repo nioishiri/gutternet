@@ -1,0 +1,33 @@
+[Unit]
+Description=GutterNet rendezvous relay
+Documentation=https://github.com/nioishiri/gutternet
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=gutternet
+Group=gutternet
+ExecStart=/usr/local/bin/gutternet-relay --listen 127.0.0.1:7777
+Restart=on-failure
+RestartSec=5s
+Environment=RUST_LOG=info
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+MemoryMax=256M
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target
