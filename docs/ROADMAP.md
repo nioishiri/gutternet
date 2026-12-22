@@ -4,7 +4,7 @@ Status: pre-alpha, unaudited. This is a direction document, not a schedule. Ther
 
 ## Where the tree is now
 
-Already in the tree with tests: `gt-core` (protocol primitives, SPAKE2 pairing, sealed hello, SAS, Noise XX channel, invites, framing), `gt-relay` (relay server/client and binary), `gt-store` (encrypted vault container), `gt-tor` (`SystemTor`: isolated C Tor process, SOCKS5, ephemeral v3 onion services via the control port), and `gt-app` (OpenTUI frontend, async backend, CLI). Also present: `scripts/fetch-opentui.sh` and a CI workflow running fmt, clippy and tests on Linux x64.
+Already in the tree with tests: `gt-core` (protocol primitives, SPAKE2 pairing, sealed hello, SAS, Noise XX channel, invites, framing), `gt-relay` (relay server/client and binary), `gt-store` (encrypted vault container), `gt-tor` (`SystemTor`: isolated C Tor process, SOCKS5, ephemeral v3 onion services via the control port), and `gt-app` (OpenTUI frontend, async backend, CLI, a few unit tests). Also present: `scripts/fetch-opentui.sh` and a local CI workflow definition (fmt, clippy, tests on Linux x64; pushing it needs GitHub workflow scope — issue #7).
 
 Still missing for a usable MVP: wiring the vault/persistence and persistent pins into the app, a chosen default public relay, app/UI and end-to-end tests with real Tor, and any release packaging (bundled Tor, video-free OpenTUI build, notices).
 
