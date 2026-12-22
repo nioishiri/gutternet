@@ -1,0 +1,391 @@
+use super::*;
+
+use std::fs;
+
+use serde::{Deserialize, Serialize};
+use tempfile::tempdir;
+
+const TEST_M_COST_KIB: u32 = 8_192;
+const TEST_T_COST: u32 = 1;
+const TEST_P_COST: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct AppStateFixture {
+    version: u32,
+    display_name: String,
+    peers: Vec<String>,
+    history_enabled: bool,
+}
+
+impl AppStateFixture {
+    fn sample() -> Self {
+        Self {
+            version: 1,
+            display_name: "Алиса".to_owned(),
+            peers: vec!["peer-onion-1".to_owned(), "peer-onion-2".to_owned()],
+            history_enabled: false,
+        }
+    }
+}
+
+fn encrypt_fast(plaintext: &[u8], passphrase: &str) -> Vec<u8> {
+    encrypt_bytes_with_params(
+        plaintext,
+        passphrase,
+        TEST_M_COST_KIB,
+        TEST_T_COST,
+        TEST_P_COST,
+    )
+    .expect("test encryption should succeed")
+}
+
+#[test]
+fn roundtrip_ascii_cyrillic_empty_and_large() {
+    let passphrase = "correct horse battery staple";
+
+    let empty = b"";
+    let blob = encrypt_fast(empty, passphrase);
+    assert_eq!(
+        decrypt_bytes(&blob, passphrase).expect("decrypt empty"),
+        empty
+    );
+
+    let cases: &[&[u8]] = &[
+        b"hello gutter",
+        "привет, мир! 🔐".as_bytes(),
+        &[0u8, 1, 2, 3, 0xff, 0xfe, 0x00, 0x80],
+    ];
+    for plaintext in cases {
+        let blob = encrypt_fast(plaintext, passphrase);
+        assert_ne!(&blob[HEADER_LEN..], *plaintext);
+        let decrypted = decrypt_bytes(&blob, passphrase).expect("decrypt");
+        assert_eq!(&decrypted, plaintext);
+    }
+
+    let large = vec![0x5a_u8; 1024 * 1024];
+    let blob = encrypt_fast(&large, passphrase);
+    assert!(blob.len() > large.len());
+    let decrypted = decrypt_bytes(&blob, passphrase).expect("decrypt large");
+    assert_eq!(decrypted, large);
+}
+
+#[test]
+fn blob_header_matches_spec() {
+    let blob = encrypt_fast(b"header check", "pw");
+    assert_eq!(&blob[..8], VAULT_MAGIC);
+    assert_eq!(blob.len(), HEADER_LEN + b"header check".len() + TAG_LEN);
+    assert_eq!(
+        u32::from_le_bytes(blob[M_COST_OFFSET..M_COST_OFFSET + 4].try_into().unwrap()),
+        TEST_M_COST_KIB
+    );
+    assert_eq!(
+        u32::from_le_bytes(blob[T_COST_OFFSET..T_COST_OFFSET + 4].try_into().unwrap()),
+        TEST_T_COST
+    );
+    assert_eq!(
+        u32::from_le_bytes(blob[P_COST_OFFSET..P_COST_OFFSET + 4].try_into().unwrap()),
+        TEST_P_COST
+    );
+}
+
+#[test]
+fn public_api_uses_default_parameters_and_roundtrips() {
+    let passphrase = "default-params-passphrase";
+    let plaintext = "привет, GutterNet!".as_bytes();
+
+    let blob = encrypt_bytes(plaintext, passphrase).expect("encrypt");
+    assert_eq!(&blob[..8], VAULT_MAGIC);
+    assert_eq!(
+        u32::from_le_bytes(blob[M_COST_OFFSET..M_COST_OFFSET + 4].try_into().unwrap()),
+        DEFAULT_ARGON2_M_COST_KIB
+    );
+    assert_eq!(
+        u32::from_le_bytes(blob[T_COST_OFFSET..T_COST_OFFSET + 4].try_into().unwrap()),
+        DEFAULT_ARGON2_T_COST
+    );
+    assert_eq!(
+        u32::from_le_bytes(blob[P_COST_OFFSET..P_COST_OFFSET + 4].try_into().unwrap()),
+        DEFAULT_ARGON2_P_COST
+    );
+
+    let decrypted = decrypt_bytes(&blob, passphrase).expect("decrypt");
+    assert_eq!(decrypted, plaintext);
+
+    assert!(matches!(
+        decrypt_bytes(&blob, "wrong passphrase"),
+        Err(StoreError::Crypto)
+    ));
+}
+
+#[test]
+fn wrong_passphrase_and_tampering_are_indistinguishable() {
+    let blob = encrypt_fast(b"secret payload", "right-passphrase");
+    let wrong = decrypt_bytes(&blob, "wrong-passphrase");
+    assert!(matches!(wrong, Err(StoreError::Crypto)));
+
+    let mut tampered = blob.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    let tamper_err = decrypt_bytes(&tampered, "right-passphrase");
+    assert!(matches!(tamper_err, Err(StoreError::Crypto)));
+}
+
+#[test]
+fn flipping_any_byte_in_blob_fails() {
+    let passphrase = "tamper-passphrase";
+    let blob = encrypt_fast(b"x", passphrase);
+    assert!(blob.len() > HEADER_LEN + TAG_LEN);
+
+    for index in 0..blob.len() {
+        let mut tampered = blob.clone();
+        tampered[index] ^= 0x01;
+        assert!(
+            decrypt_bytes(&tampered, passphrase).is_err(),
+            "flipping byte {index} must fail"
+        );
+    }
+}
+
+#[test]
+fn every_truncation_and_extension_fails() {
+    let passphrase = "truncate-passphrase";
+    let blob = encrypt_fast(b"truncate me", passphrase);
+
+    for len in 0..blob.len() {
+        assert!(
+            decrypt_bytes(&blob[..len], passphrase).is_err(),
+            "truncated blob of length {len} must fail"
+        );
+    }
+
+    let mut extended = blob.clone();
+    extended.push(0x00);
+    assert!(decrypt_bytes(&extended, passphrase).is_err());
+}
+
+#[test]
+fn out_of_range_parameters_are_rejected_as_invalid_format() {
+    let blob = encrypt_fast(b"params", "pw");
+
+    let rewrite = |m: u32, t: u32, p: u32| {
+        let mut modified = blob.clone();
+        modified[M_COST_OFFSET..M_COST_OFFSET + 4].copy_from_slice(&m.to_le_bytes());
+        modified[T_COST_OFFSET..T_COST_OFFSET + 4].copy_from_slice(&t.to_le_bytes());
+        modified[P_COST_OFFSET..P_COST_OFFSET + 4].copy_from_slice(&p.to_le_bytes());
+        modified
+    };
+
+    let bad_params = [
+        (0, 1, 1),
+        (8_191, 1, 1),
+        (1_048_577, 1, 1),
+        (u32::MAX, 1, 1),
+        (TEST_M_COST_KIB, 0, 1),
+        (TEST_M_COST_KIB, 11, 1),
+        (TEST_M_COST_KIB, 1, 0),
+        (TEST_M_COST_KIB, 1, 9),
+    ];
+    for (m, t, p) in bad_params {
+        let modified = rewrite(m, t, p);
+        assert!(
+            matches!(
+                decrypt_bytes(&modified, "pw"),
+                Err(StoreError::InvalidFormat(_))
+            ),
+            "params m={m}, t={t}, p={p} must be rejected"
+        );
+    }
+
+    // In-range but different parameters produce a wrong key -> Crypto.
+    let modified = rewrite(9_216, TEST_T_COST, TEST_P_COST);
+    assert!(matches!(
+        decrypt_bytes(&modified, "pw"),
+        Err(StoreError::Crypto)
+    ));
+}
+
+#[test]
+fn invalid_blobs_return_invalid_format() {
+    assert!(matches!(
+        decrypt_bytes(&[], "pw"),
+        Err(StoreError::InvalidFormat(_))
+    ));
+
+    let blob = encrypt_fast(b"", "pw");
+    assert_eq!(blob.len(), MIN_BLOB_LEN);
+
+    // Bad magic.
+    let mut bad_magic = blob.clone();
+    bad_magic[0] = b'X';
+    assert!(matches!(
+        decrypt_bytes(&bad_magic, "pw"),
+        Err(StoreError::InvalidFormat(_))
+    ));
+
+    // One byte short of the minimum.
+    assert!(matches!(
+        decrypt_bytes(&blob[..MIN_BLOB_LEN - 1], "pw"),
+        Err(StoreError::InvalidFormat(_))
+    ));
+
+    // Non-blob data.
+    assert!(matches!(
+        decrypt_bytes(
+            b"totally not a vault file at all, just some text......",
+            "pw"
+        ),
+        Err(StoreError::InvalidFormat(_))
+    ));
+}
+
+#[test]
+fn save_encrypted_and_load_encrypted_roundtrip_and_overwrite() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("nested").join("vault.json.enc");
+    let state = AppStateFixture::sample();
+
+    assert!(!vault_exists(&path));
+    save_encrypted_with_params(
+        &path,
+        "pass-1",
+        &state,
+        TEST_M_COST_KIB,
+        TEST_T_COST,
+        TEST_P_COST,
+    )
+    .expect("save");
+    assert!(vault_exists(&path));
+
+    let loaded: AppStateFixture = load_encrypted(&path, "pass-1").expect("load");
+    assert_eq!(loaded, state);
+
+    // Plaintext must not leak into the file.
+    let raw = fs::read(&path).expect("read vault");
+    let raw_text = String::from_utf8_lossy(&raw);
+    assert!(!raw_text.contains("Алиса"));
+    assert!(!raw_text.contains("display_name"));
+
+    // Wrong passphrase fails without panicking.
+    assert!(matches!(
+        load_encrypted::<AppStateFixture>(&path, "pass-2"),
+        Err(StoreError::Crypto)
+    ));
+
+    // Overwrite with a new value and a new passphrase.
+    let mut updated = state.clone();
+    updated.version = 2;
+    updated.display_name = "Боб".to_owned();
+    updated.history_enabled = true;
+    save_encrypted_with_params(
+        &path,
+        "pass-2",
+        &updated,
+        TEST_M_COST_KIB,
+        TEST_T_COST,
+        TEST_P_COST,
+    )
+    .expect("overwrite");
+    let loaded: AppStateFixture = load_encrypted(&path, "pass-2").expect("load updated");
+    assert_eq!(loaded, updated);
+
+    // No leftover temp files.
+    let entries: Vec<_> = fs::read_dir(path.parent().unwrap())
+        .expect("read_dir")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert_eq!(entries, vec![std::ffi::OsString::from("vault.json.enc")]);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&path).expect("metadata").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+}
+
+#[test]
+fn public_save_encrypted_and_load_encrypted() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("vault.json.enc");
+    let state = AppStateFixture::sample();
+
+    save_encrypted(&path, "public-api-passphrase", &state).expect("save_encrypted");
+    let loaded: AppStateFixture =
+        load_encrypted(&path, "public-api-passphrase").expect("load_encrypted");
+    assert_eq!(loaded, state);
+}
+
+#[test]
+fn missing_files_produce_errors() {
+    let dir = tempdir().expect("tempdir");
+    let missing_vault = dir.path().join("does-not-exist.enc");
+    let missing_json = dir.path().join("does-not-exist.json");
+
+    assert!(!vault_exists(&missing_vault));
+    assert!(matches!(
+        load_encrypted::<AppStateFixture>(&missing_vault, "pw"),
+        Err(StoreError::Io(_))
+    ));
+    assert!(matches!(
+        load_json::<AppStateFixture>(&missing_json),
+        Err(StoreError::Io(_))
+    ));
+}
+
+#[test]
+fn save_json_atomic_and_load_json() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("nested").join("config.json");
+    let state = AppStateFixture::sample();
+
+    save_json_atomic(&path, &state).expect("save json");
+    assert!(vault_exists(&path));
+    let loaded: AppStateFixture = load_json(&path).expect("load json");
+    assert_eq!(loaded, state);
+
+    // Overwrite in place.
+    let mut updated = state.clone();
+    updated.peers.push("peer-onion-3".to_owned());
+    save_json_atomic(&path, &updated).expect("overwrite json");
+    let loaded: AppStateFixture = load_json(&path).expect("load updated json");
+    assert_eq!(loaded, updated);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&path).expect("metadata").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    let entries: Vec<_> = fs::read_dir(path.parent().unwrap())
+        .expect("read_dir")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert_eq!(entries, vec![std::ffi::OsString::from("config.json")]);
+}
+
+#[test]
+fn malformed_json_in_saved_files_is_an_error() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("broken.json");
+    fs::write(&path, b"{not valid json").expect("write");
+    assert!(matches!(
+        load_json::<AppStateFixture>(&path),
+        Err(StoreError::Serialization(_))
+    ));
+
+    let vault_path = dir.path().join("garbage.enc");
+    fs::write(&vault_path, b"garbage garbage garbage garbage").expect("write");
+    assert!(matches!(
+        load_encrypted::<AppStateFixture>(&vault_path, "pw"),
+        Err(StoreError::InvalidFormat(_))
+    ));
+}
+
+#[test]
+fn error_messages_do_not_leak_passphrase() {
+    let passphrase = "super-secret-passphrase-123";
+    let err = decrypt_bytes(b"short", passphrase).expect_err("must fail");
+    let rendered = format!("{err} {err:?}");
+    assert!(!rendered.contains(passphrase));
+}
