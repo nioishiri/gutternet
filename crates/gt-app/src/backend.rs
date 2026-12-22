@@ -1,0 +1,1412 @@
+//! Asynchronous backend: manages Tor, rendezvous pairing, direct P2P channels
+//! and the in-memory chat state. The OpenTUI frontend only sends [`UiCommand`]s
+//! and renders [`BackendEvent`] snapshots.
+
+use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use opentui::prelude::AppProxy;
+use rand::RngCore;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+
+use gt_core::{
+    ChatMessage, DIRECT_FRAME_MAX, Identity, Invite, PairingCode, PeerHello, Role, accept_noise,
+    dial_noise, format_sas, generate_invite_token, generate_pairing_code, invite_prologue,
+    pake_start, parse_pairing_code, read_frame, write_frame,
+};
+use gt_relay::{RelayRole, client_join};
+use gt_tor::{SystemTor, TorConfig};
+
+use crate::model::{
+    BackendEvent, ChatMode, ChatPhase, ChatView, DeliveryStatus, MessageView, NoticeLevel, TorView,
+    UiCommand,
+};
+use crate::net::{BoxStream, Net, RelayTarget};
+
+const DIRECT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(25);
+const DIRECT_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_MESSAGE_CHARS: usize = 4000;
+
+/// Default relay baked into release builds. Kept empty until the public
+/// rendezvous relay is deployed; `--relay` / `GUTTERNET_RELAY` override it.
+pub const DEFAULT_RELAY: Option<&str> = None;
+
+#[derive(Clone, Debug)]
+pub struct BackendConfig {
+    pub relay: Option<RelayTarget>,
+    pub local: bool,
+    pub tor_bin: Option<PathBuf>,
+    pub data_dir: PathBuf,
+    pub bootstrap_timeout: Duration,
+}
+
+/// Handle owned by the UI thread.
+pub struct BackendHandle {
+    cmd_tx: UnboundedSender<UiCommand>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl BackendHandle {
+    pub fn spawn(proxy: AppProxy, config: BackendConfig) -> Self {
+        let (cmd_tx, cmd_rx) = unbounded_channel();
+        let join = std::thread::Builder::new()
+            .name("gt-backend".to_string())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .thread_name("gt-net")
+                    .build()
+                    .expect("build backend Tokio runtime");
+                runtime.block_on(run_backend(proxy, config, cmd_rx));
+            })
+            .expect("spawn backend thread");
+        Self {
+            cmd_tx,
+            join: Some(join),
+        }
+    }
+
+    pub fn sender(&self) -> UnboundedSender<UiCommand> {
+        self.cmd_tx.clone()
+    }
+
+    /// Ask the backend to stop and wait for its thread (bounded by the shutdown
+    /// handling inside the backend).
+    pub fn shutdown(mut self) {
+        let _ = self.cmd_tx.send(UiCommand::Shutdown);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for BackendHandle {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.send(UiCommand::Shutdown);
+    }
+}
+
+enum InternalEvent {
+    TorStatus { percent: u8, summary: String },
+    TorReady(Arc<SystemTor>),
+    TorFailed(String),
+    ChatUpdate { chat_id: String, update: ChatUpdate },
+}
+
+enum ChatUpdate {
+    Phase {
+        phase: ChatPhase,
+        status_text: String,
+    },
+    SasReady {
+        sas: String,
+    },
+    InviteReady {
+        invite: String,
+    },
+    SafetyCode {
+        code: String,
+    },
+    PeerText {
+        id: String,
+        body: String,
+    },
+    Acked {
+        id: String,
+    },
+    Sent {
+        ids: Vec<String>,
+    },
+}
+
+enum ChatTaskCommand {
+    ConfirmSas(bool),
+    SendText { id: String, body: String },
+}
+
+struct ChatRecord {
+    view: ChatView,
+    task_tx: UnboundedSender<ChatTaskCommand>,
+    seen_messages: HashSet<String>,
+}
+
+struct Backend {
+    proxy: AppProxy,
+    config: BackendConfig,
+    net: Option<Net>,
+    internal_tx: UnboundedSender<InternalEvent>,
+    chats: Vec<ChatRecord>,
+    task_handles: Vec<JoinHandle<()>>,
+}
+
+async fn run_backend(
+    proxy: AppProxy,
+    config: BackendConfig,
+    mut cmd_rx: UnboundedReceiver<UiCommand>,
+) {
+    let (internal_tx, mut internal_rx) = unbounded_channel::<InternalEvent>();
+    let mut backend = Backend {
+        proxy: proxy.clone(),
+        config: config.clone(),
+        net: None,
+        internal_tx: internal_tx.clone(),
+        chats: Vec::new(),
+        task_handles: Vec::new(),
+    };
+
+    if config.local {
+        backend.net = Some(Net::Local);
+        send_event(&proxy, BackendEvent::Tor(TorView::Ready { local: true }));
+    } else {
+        send_event(&proxy, BackendEvent::Tor(TorView::Starting));
+        let tx = internal_tx.clone();
+        let cfg = config.clone();
+        tokio::spawn(async move { run_tor_start(cfg, tx).await });
+    }
+
+    loop {
+        tokio::select! {
+            cmd = cmd_rx.recv() => {
+                let Some(cmd) = cmd else { break };
+                let stop = backend.handle_command(cmd).await;
+                if stop { break; }
+            }
+            Some(event) = internal_rx.recv() => {
+                backend.handle_internal(event);
+            }
+        }
+    }
+
+    // Stop chat tasks and the Tor child process before leaving the runtime.
+    for handle in &backend.task_handles {
+        handle.abort();
+    }
+    if let Some(Net::Tor(tor)) = backend.net.take()
+        && let Ok(tor) = Arc::try_unwrap(tor)
+    {
+        let _ = timeout(Duration::from_secs(3), tor.shutdown()).await;
+    }
+}
+
+fn send_event(proxy: &AppProxy, event: BackendEvent) {
+    let _ = proxy.send(event);
+}
+
+async fn run_tor_start(config: BackendConfig, tx: UnboundedSender<InternalEvent>) {
+    let tor_config = TorConfig {
+        tor_bin: config.tor_bin.clone(),
+        data_dir: config.data_dir.join("tor"),
+        bootstrap_timeout: config.bootstrap_timeout,
+        extra_torrc_lines: Vec::new(),
+    };
+    let tor = match SystemTor::start(tor_config).await {
+        Ok(tor) => Arc::new(tor),
+        Err(err) => {
+            let _ = tx.send(InternalEvent::TorFailed(format!("{err:#}")));
+            return;
+        }
+    };
+    let deadline = tokio::time::Instant::now() + config.bootstrap_timeout;
+    loop {
+        match tor.bootstrap_status().await {
+            Ok(status) => {
+                let _ = tx.send(InternalEvent::TorStatus {
+                    percent: status.bootstrap_percent,
+                    summary: status.summary.clone(),
+                });
+                if status.ready || status.bootstrap_percent >= 100 {
+                    let _ = tx.send(InternalEvent::TorReady(tor));
+                    return;
+                }
+            }
+            Err(err) => {
+                if tokio::time::Instant::now() >= deadline {
+                    let _ = tx.send(InternalEvent::TorFailed(format!(
+                        "Tor bootstrap failed: {err:#}"
+                    )));
+                    return;
+                }
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let _ = tx.send(InternalEvent::TorFailed(
+                "Tor bootstrap timed out; the network may block Tor (bridges are a roadmap item)"
+                    .to_string(),
+            ));
+            if let Ok(tor) = Arc::try_unwrap(tor) {
+                let _ = tor.shutdown().await;
+            }
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(700)).await;
+    }
+}
+
+impl Backend {
+    async fn handle_command(&mut self, command: UiCommand) -> bool {
+        match command {
+            UiCommand::Shutdown => return true,
+            UiCommand::CreateCode => self.cmd_create_code().await,
+            UiCommand::JoinCode(raw) => self.cmd_join_code(raw).await,
+            UiCommand::CreateInvite => self.cmd_create_invite().await,
+            UiCommand::ImportInvite(raw) => self.cmd_import_invite(raw).await,
+            UiCommand::ConfirmSas { chat_id, accept } => self.cmd_confirm_sas(&chat_id, accept),
+            UiCommand::SendText { chat_id, body } => self.cmd_send_text(&chat_id, body),
+        }
+        false
+    }
+
+    fn net_or_notice(&self, action: &str) -> Option<Net> {
+        match &self.net {
+            Some(net) => Some(net.clone()),
+            None => {
+                self.notice(
+                    NoticeLevel::Error,
+                    format!(
+                        "{action}: Tor ещё не готов. Дождитесь подключения Tor или проверьте сеть."
+                    ),
+                );
+                None
+            }
+        }
+    }
+
+    fn notice(&self, level: NoticeLevel, text: impl Into<String>) {
+        send_event(
+            &self.proxy,
+            BackendEvent::Notice {
+                level,
+                text: text.into(),
+            },
+        );
+    }
+
+    fn snapshot(&self) -> Vec<ChatView> {
+        self.chats.iter().map(|c| c.view.clone()).collect()
+    }
+
+    fn emit_chats(&self) {
+        send_event(&self.proxy, BackendEvent::Chats(self.snapshot()));
+    }
+
+    async fn cmd_create_code(&mut self) {
+        let Some(net) = self.net_or_notice("Кодовое слово") else {
+            return;
+        };
+        let Some(relay) = self.config.relay.clone() else {
+            self.notice(
+                NoticeLevel::Error,
+                "Rendezvous-relay не настроен. Запустите с --relay <onion[:port]> или используйте приглашение.",
+            );
+            return;
+        };
+        let code = match generate_pairing_code() {
+            Ok(code) => code,
+            Err(err) => {
+                self.notice(NoticeLevel::Error, format!("Не удалось создать код: {err}"));
+                return;
+            }
+        };
+        let identity = match Identity::generate() {
+            Ok(id) => id,
+            Err(err) => {
+                self.notice(
+                    NoticeLevel::Error,
+                    format!("Не удалось создать ключи чата: {err}"),
+                );
+                return;
+            }
+        };
+        let chat_id = random_hex(8);
+        let title = format!("Код {}", code.nameplate());
+        let view = ChatView {
+            id: chat_id.clone(),
+            title,
+            mode: ChatMode::Code,
+            phase: ChatPhase::WaitingPeer,
+            status_text: "Ожидание собеседника на relay…".to_string(),
+            code: Some(code.display()),
+            invite: None,
+            sas: None,
+            safety_code: None,
+            messages: Vec::new(),
+        };
+        self.spawn_chat(view, identity, ChatTaskKind::Code { code, relay, net });
+        self.emit_chats();
+    }
+
+    async fn cmd_join_code(&mut self, raw: String) {
+        let Some(net) = self.net_or_notice("Подключение по коду") else {
+            return;
+        };
+        let Some(relay) = self.config.relay.clone() else {
+            self.notice(
+                NoticeLevel::Error,
+                "Rendezvous-relay не настроен. Запустите с --relay <onion[:port]>.",
+            );
+            return;
+        };
+        let code = match parse_pairing_code(&raw) {
+            Ok(code) => code,
+            Err(err) => {
+                self.notice(NoticeLevel::Error, format!("Неверный код: {err}"));
+                return;
+            }
+        };
+        let identity = match Identity::generate() {
+            Ok(id) => id,
+            Err(err) => {
+                self.notice(
+                    NoticeLevel::Error,
+                    format!("Не удалось создать ключи чата: {err}"),
+                );
+                return;
+            }
+        };
+        let chat_id = random_hex(8);
+        let view = ChatView {
+            id: chat_id.clone(),
+            title: format!("Код {}", code.nameplate()),
+            mode: ChatMode::Code,
+            phase: ChatPhase::WaitingPeer,
+            status_text: "Подключение к relay и поиск собеседника…".to_string(),
+            code: Some(code.display()),
+            invite: None,
+            sas: None,
+            safety_code: None,
+            messages: Vec::new(),
+        };
+        self.spawn_chat(view, identity, ChatTaskKind::Code { code, relay, net });
+        self.emit_chats();
+    }
+
+    async fn cmd_create_invite(&mut self) {
+        let Some(net) = self.net_or_notice("Приглашение") else {
+            return;
+        };
+        let identity = match Identity::generate() {
+            Ok(id) => id,
+            Err(err) => {
+                self.notice(
+                    NoticeLevel::Error,
+                    format!("Не удалось создать ключи чата: {err}"),
+                );
+                return;
+            }
+        };
+        let chat_id = random_hex(8);
+        let n = self
+            .chats
+            .iter()
+            .filter(|c| c.view.mode == ChatMode::InviteHost)
+            .count()
+            + 1;
+        let view = ChatView {
+            id: chat_id.clone(),
+            title: format!("Приглашение #{n}"),
+            mode: ChatMode::InviteHost,
+            phase: ChatPhase::WaitingPeer,
+            status_text: "Публикация onion-сервиса…".to_string(),
+            code: None,
+            invite: None,
+            sas: None,
+            safety_code: None,
+            messages: Vec::new(),
+        };
+        self.spawn_chat(view, identity, ChatTaskKind::InviteHost { net });
+        self.emit_chats();
+    }
+
+    async fn cmd_import_invite(&mut self, raw: String) {
+        let Some(net) = self.net_or_notice("Импорт приглашения") else {
+            return;
+        };
+        let invite = match parse_invite_for_net(&net, raw.trim()) {
+            Ok(invite) => invite,
+            Err(err) => {
+                self.notice(NoticeLevel::Error, format!("Неверное приглашение: {err}"));
+                return;
+            }
+        };
+        let identity = match Identity::generate() {
+            Ok(id) => id,
+            Err(err) => {
+                self.notice(
+                    NoticeLevel::Error,
+                    format!("Не удалось создать ключи чата: {err}"),
+                );
+                return;
+            }
+        };
+        let chat_id = random_hex(8);
+        let n = self
+            .chats
+            .iter()
+            .filter(|c| c.view.mode == ChatMode::InviteGuest)
+            .count()
+            + 1;
+        let view = ChatView {
+            id: chat_id.clone(),
+            title: format!("Чат по приглашению #{n}"),
+            mode: ChatMode::InviteGuest,
+            phase: ChatPhase::Connecting,
+            status_text: "Подключение по приглашению…".to_string(),
+            code: None,
+            invite: None,
+            sas: None,
+            safety_code: None,
+            messages: Vec::new(),
+        };
+        self.spawn_chat(view, identity, ChatTaskKind::InviteGuest { invite, net });
+        self.emit_chats();
+    }
+
+    fn cmd_confirm_sas(&mut self, chat_id: &str, accept: bool) {
+        let Some(chat) = self.chats.iter_mut().find(|c| c.view.id == chat_id) else {
+            return;
+        };
+        if chat.view.phase != ChatPhase::AwaitingSas {
+            return;
+        }
+        let _ = chat.task_tx.send(ChatTaskCommand::ConfirmSas(accept));
+        if accept {
+            chat.view.phase = ChatPhase::Connecting;
+            chat.view.status_text = "Установка прямого P2P-соединения…".to_string();
+        } else {
+            chat.view.phase = ChatPhase::Closed;
+            chat.view.status_text = "Знакомство отменено".to_string();
+        }
+        self.emit_chats();
+    }
+
+    fn cmd_send_text(&mut self, chat_id: &str, body: String) {
+        let body = body.trim().to_string();
+        if body.is_empty() {
+            return;
+        }
+        if body.chars().count() > MAX_MESSAGE_CHARS {
+            self.notice(
+                NoticeLevel::Error,
+                format!("Сообщение длиннее {MAX_MESSAGE_CHARS} символов"),
+            );
+            return;
+        }
+        let Some(chat) = self.chats.iter_mut().find(|c| c.view.id == chat_id) else {
+            return;
+        };
+        if !matches!(
+            chat.view.phase,
+            ChatPhase::Connecting | ChatPhase::Online | ChatPhase::Offline
+        ) {
+            self.notice(NoticeLevel::Info, "Чат ещё не готов к отправке сообщений");
+            return;
+        }
+        let id = random_hex(8);
+        chat.view.messages.push(MessageView {
+            id: id.clone(),
+            outgoing: true,
+            body: body.clone(),
+            status: Some(DeliveryStatus::Queued),
+        });
+        let _ = chat.task_tx.send(ChatTaskCommand::SendText { id, body });
+        self.emit_chats();
+    }
+
+    fn spawn_chat(&mut self, view: ChatView, identity: Identity, kind: ChatTaskKind) {
+        let chat_id = view.id.clone();
+        let (task_tx, task_rx) = unbounded_channel();
+        let tx = self.internal_tx.clone();
+        let handle = tokio::spawn(async move {
+            run_chat_task(chat_id, identity, kind, task_rx, tx).await;
+        });
+        self.task_handles.push(handle);
+        self.chats.push(ChatRecord {
+            view,
+            task_tx,
+            seen_messages: HashSet::new(),
+        });
+    }
+
+    fn handle_internal(&mut self, event: InternalEvent) {
+        match event {
+            InternalEvent::TorStatus { percent, summary } => {
+                send_event(
+                    &self.proxy,
+                    BackendEvent::Tor(TorView::Bootstrapping { percent, summary }),
+                );
+            }
+            InternalEvent::TorReady(tor) => {
+                self.net = Some(Net::Tor(tor));
+                send_event(
+                    &self.proxy,
+                    BackendEvent::Tor(TorView::Ready { local: false }),
+                );
+            }
+            InternalEvent::TorFailed(err) => {
+                send_event(&self.proxy, BackendEvent::Tor(TorView::Failed(err)));
+            }
+            InternalEvent::ChatUpdate { chat_id, update } => {
+                let Some(chat) = self.chats.iter_mut().find(|c| c.view.id == chat_id) else {
+                    return;
+                };
+                match update {
+                    ChatUpdate::Phase { phase, status_text } => {
+                        chat.view.phase = phase;
+                        chat.view.status_text = status_text;
+                        if phase == ChatPhase::Offline {
+                            for msg in &mut chat.view.messages {
+                                if msg.outgoing && msg.status != Some(DeliveryStatus::Delivered) {
+                                    msg.status = Some(DeliveryStatus::Queued);
+                                }
+                            }
+                        }
+                    }
+                    ChatUpdate::SasReady { sas } => {
+                        chat.view.sas = Some(sas);
+                        chat.view.phase = ChatPhase::AwaitingSas;
+                        chat.view.status_text =
+                            "Сверьте код безопасности с собеседником".to_string();
+                    }
+                    ChatUpdate::InviteReady { invite } => {
+                        chat.view.invite = Some(invite);
+                        chat.view.status_text = "Ожидание подключения по приглашению…".to_string();
+                    }
+                    ChatUpdate::SafetyCode { code } => {
+                        chat.view.safety_code = Some(code);
+                    }
+                    ChatUpdate::PeerText { id, body } => {
+                        if chat.seen_messages.insert(id.clone()) {
+                            chat.view.messages.push(MessageView {
+                                id,
+                                outgoing: false,
+                                body,
+                                status: None,
+                            });
+                        }
+                    }
+                    ChatUpdate::Acked { id } => {
+                        if let Some(msg) = chat
+                            .view
+                            .messages
+                            .iter_mut()
+                            .find(|m| m.outgoing && m.id == id)
+                        {
+                            msg.status = Some(DeliveryStatus::Delivered);
+                        }
+                    }
+                    ChatUpdate::Sent { ids } => {
+                        for id in ids {
+                            if let Some(msg) = chat
+                                .view
+                                .messages
+                                .iter_mut()
+                                .find(|m| m.outgoing && m.id == id)
+                                && msg.status == Some(DeliveryStatus::Queued)
+                            {
+                                msg.status = Some(DeliveryStatus::Sent);
+                            }
+                        }
+                    }
+                }
+                self.emit_chats();
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Chat tasks
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+enum ChatTaskKind {
+    Code {
+        code: PairingCode,
+        relay: RelayTarget,
+        net: Net,
+    },
+    InviteHost {
+        net: Net,
+    },
+    InviteGuest {
+        invite: Invite,
+        net: Net,
+    },
+}
+
+fn update(tx: &UnboundedSender<InternalEvent>, chat_id: &str, update: ChatUpdate) {
+    let _ = tx.send(InternalEvent::ChatUpdate {
+        chat_id: chat_id.to_string(),
+        update,
+    });
+}
+
+async fn run_chat_task(
+    chat_id: String,
+    identity: Identity,
+    kind: ChatTaskKind,
+    cmd_rx: UnboundedReceiver<ChatTaskCommand>,
+    tx: UnboundedSender<InternalEvent>,
+) {
+    let result = match kind {
+        ChatTaskKind::Code { code, relay, net } => {
+            run_code(&chat_id, identity, code, relay, net, cmd_rx, &tx).await
+        }
+        ChatTaskKind::InviteHost { net } => {
+            run_invite_host(&chat_id, identity, net, cmd_rx, &tx).await
+        }
+        ChatTaskKind::InviteGuest { invite, net } => {
+            run_invite_guest(&chat_id, identity, invite, net, cmd_rx, &tx).await
+        }
+    };
+    if let Err(err) = result {
+        tracing::warn!(chat_id = %chat_id, error = %format!("{err:#}"), "chat task failed");
+        update(
+            &tx,
+            &chat_id,
+            ChatUpdate::Phase {
+                phase: ChatPhase::Closed,
+                status_text: format!("Ошибка: {err:#}"),
+            },
+        );
+    }
+}
+
+async fn run_code(
+    chat_id: &str,
+    identity: Identity,
+    code: PairingCode,
+    relay: RelayTarget,
+    net: Net,
+    mut cmd_rx: UnboundedReceiver<ChatTaskCommand>,
+    tx: &UnboundedSender<InternalEvent>,
+) -> Result<()> {
+    let (listener, addr) = net.bind_listener().await?;
+    let published = net.publish_onion(addr.port()).await?;
+    let stream = net
+        .connect(&relay.host, relay.port)
+        .await
+        .with_context(|| format!("подключение к relay {}", relay.display()))?;
+    let (relay_role, mut relay_conn) = client_join(stream, code.slot())
+        .await
+        .context("вход в rendezvous-relay")?;
+    let role = match relay_role {
+        RelayRole::A => Role::A,
+        RelayRole::B => Role::B,
+    };
+    update(
+        tx,
+        chat_id,
+        ChatUpdate::Phase {
+            phase: ChatPhase::WaitingPeer,
+            status_text: "Собеседник найден, идёт PAKE…".to_string(),
+        },
+    );
+
+    // PAKE exchange through the relay.
+    let (pake_state, my_pake) = pake_start(role, &code)?;
+    let peer_pake = match role {
+        Role::A => {
+            relay_conn
+                .send_frame(&my_pake)
+                .await
+                .context("отправка PAKE")?;
+            relay_conn
+                .recv_frame()
+                .await
+                .context("ожидание PAKE собеседника")?
+        }
+        Role::B => {
+            let msg = relay_conn
+                .recv_frame()
+                .await
+                .context("ожидание PAKE собеседника")?;
+            relay_conn
+                .send_frame(&my_pake)
+                .await
+                .context("отправка PAKE")?;
+            msg
+        }
+    };
+    let keys = pake_state.finish(&peer_pake)?;
+
+    // Authenticated hello exchange: onion addresses and Noise static keys.
+    let own_hello = PeerHello::new(
+        identity.public_bytes(),
+        published.host.clone(),
+        published.advertised_port,
+    );
+    let peer_hello = match role {
+        Role::A => {
+            let sealed = keys.seal_hello(Role::A, &own_hello)?;
+            relay_conn
+                .send_frame(&sealed)
+                .await
+                .context("отправка hello")?;
+            let data = relay_conn
+                .recv_frame()
+                .await
+                .context("ожидание hello собеседника")?;
+            keys.open_hello(Role::B, &data)?
+        }
+        Role::B => {
+            let data = relay_conn
+                .recv_frame()
+                .await
+                .context("ожидание hello собеседника")?;
+            let hello = keys.open_hello(Role::A, &data)?;
+            let sealed = keys.seal_hello(Role::B, &own_hello)?;
+            relay_conn
+                .send_frame(&sealed)
+                .await
+                .context("отправка hello")?;
+            hello
+        }
+    };
+    // The rendezvous relay is no longer needed once both hellos are exchanged.
+    drop(relay_conn);
+
+    let peer_identity = peer_hello.identity_bytes()?;
+    let (id_a, id_b) = match role {
+        Role::A => (identity.public_bytes(), peer_identity),
+        Role::B => (peer_identity, identity.public_bytes()),
+    };
+    let sas = keys.sas(&id_a, &id_b);
+    let prologue = keys.prologue(&id_a, &id_b);
+    update(tx, chat_id, ChatUpdate::SasReady { sas });
+
+    // Wait for the user to compare the SAS out of band.
+    loop {
+        match cmd_rx.recv().await {
+            Some(ChatTaskCommand::ConfirmSas(true)) => break,
+            Some(ChatTaskCommand::ConfirmSas(false)) | None => return Ok(()),
+            Some(ChatTaskCommand::SendText { .. }) => {
+                // The backend refuses to send before the SAS is confirmed; ignore safely.
+            }
+        }
+    }
+
+    update(
+        tx,
+        chat_id,
+        ChatUpdate::Phase {
+            phase: ChatPhase::Connecting,
+            status_text: "Установка прямого P2P-соединения…".to_string(),
+        },
+    );
+
+    // Only role B dials; role A accepts. This removes simultaneous-dial races.
+    let mode = match role {
+        Role::A => DirectMode::CodeListen {
+            expected_remote: peer_identity,
+            prologue,
+        },
+        Role::B => DirectMode::CodeDial {
+            host: peer_hello.onion_address.clone(),
+            port: peer_hello.onion_port,
+            expected_remote: peer_identity,
+            prologue,
+        },
+    };
+    let listener_opt = if matches!(role, Role::A) {
+        Some(listener)
+    } else {
+        None
+    };
+    tracing::debug!(chat_id, ?role, "entering direct supervisor");
+    run_direct(chat_id, identity, net, listener_opt, mode, cmd_rx, tx).await
+}
+
+async fn run_invite_host(
+    chat_id: &str,
+    identity: Identity,
+    net: Net,
+    cmd_rx: UnboundedReceiver<ChatTaskCommand>,
+    tx: &UnboundedSender<InternalEvent>,
+) -> Result<()> {
+    let (listener, addr) = net.bind_listener().await?;
+    let published = net.publish_onion(addr.port()).await?;
+    let token = generate_invite_token();
+    let invite_uri = if net.is_local() {
+        // Development mode has no onion address; core keeps `.onion` validation strict.
+        format!(
+            "gutternet://invite/v1/{}:{}/{}",
+            published.host, published.advertised_port, token
+        )
+    } else {
+        Invite::new(
+            published.host.clone(),
+            published.advertised_port,
+            token.clone(),
+        )?
+        .display()
+    };
+    update(tx, chat_id, ChatUpdate::InviteReady { invite: invite_uri });
+
+    let mode = DirectMode::InviteListen {
+        token: token.clone(),
+        prologue: invite_prologue(&token),
+    };
+    run_direct(chat_id, identity, net, Some(listener), mode, cmd_rx, tx).await
+}
+
+async fn run_invite_guest(
+    chat_id: &str,
+    identity: Identity,
+    invite: Invite,
+    net: Net,
+    cmd_rx: UnboundedReceiver<ChatTaskCommand>,
+    tx: &UnboundedSender<InternalEvent>,
+) -> Result<()> {
+    let mode = DirectMode::InviteDial {
+        host: invite.onion_address.clone(),
+        port: invite.port,
+        token: invite.token.clone(),
+        prologue: invite_prologue(&invite.token),
+        expected_remote: None,
+    };
+    run_direct(chat_id, identity, net, None, mode, cmd_rx, tx).await
+}
+
+// ---------------------------------------------------------------------------
+// Direct connection supervisor
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+enum DirectMode {
+    CodeListen {
+        expected_remote: [u8; 32],
+        prologue: [u8; 32],
+    },
+    CodeDial {
+        host: String,
+        port: u16,
+        expected_remote: [u8; 32],
+        prologue: [u8; 32],
+    },
+    InviteListen {
+        token: String,
+        prologue: [u8; 32],
+    },
+    InviteDial {
+        host: String,
+        port: u16,
+        token: String,
+        prologue: [u8; 32],
+        expected_remote: Option<[u8; 32]>,
+    },
+}
+
+struct Acquired {
+    stream: BoxStream,
+    channel: gt_core::SecureChannel,
+    remote_static: [u8; 32],
+    handshake_hash: [u8; 32],
+}
+
+async fn accept_any(
+    listener: Option<&TcpListener>,
+) -> std::io::Result<(TcpStream, std::net::SocketAddr)> {
+    match listener {
+        Some(listener) => listener.accept().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn read_line_limited(stream: &mut (impl AsyncReadExt + Unpin), max: usize) -> Result<String> {
+    let mut buf = Vec::new();
+    loop {
+        let byte = stream.read_u8().await.context("read auth line")?;
+        if byte == b'\n' {
+            break;
+        }
+        if byte != b'\r' {
+            buf.push(byte);
+        }
+        if buf.len() > max {
+            bail!("auth line too long");
+        }
+    }
+    String::from_utf8(buf).context("auth line is not UTF-8")
+}
+
+fn token_matches(expected: &str, provided: &str) -> bool {
+    let a = expected.as_bytes();
+    let b = provided.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Reads `AUTH <token>\n`, verifies it in constant time and answers `OK\n`.
+async fn server_auth(stream: &mut BoxStream, token: &str) -> Result<()> {
+    let line = read_line_limited(stream, 128).await?;
+    let provided = line
+        .strip_prefix("AUTH ")
+        .ok_or_else(|| anyhow!("expected AUTH line"))?;
+    if !token_matches(token, provided) {
+        bail!("invalid invite token");
+    }
+    stream.write_all(b"OK\n").await.context("write auth OK")?;
+    stream.flush().await.context("flush auth OK")?;
+    Ok(())
+}
+
+async fn client_auth(stream: &mut BoxStream, token: &str) -> Result<()> {
+    stream
+        .write_all(format!("AUTH {token}\n").as_bytes())
+        .await
+        .context("write AUTH")?;
+    stream.flush().await.context("flush AUTH")?;
+    let line = read_line_limited(stream, 16).await?;
+    if line.trim() != "OK" {
+        bail!("invite rejected by peer");
+    }
+    Ok(())
+}
+
+async fn accept_connection(
+    tcp: TcpStream,
+    mode: &DirectMode,
+    identity: &Identity,
+    pinned: Option<[u8; 32]>,
+) -> Result<Acquired> {
+    let _ = tcp.set_nodelay(true);
+    let mut stream: BoxStream = Box::new(tcp);
+    let (expected, prologue) = match mode {
+        DirectMode::CodeListen {
+            expected_remote,
+            prologue,
+        } => (Some(*expected_remote), *prologue),
+        DirectMode::InviteListen { token, prologue } => {
+            server_auth(&mut stream, token).await?;
+            (pinned, *prologue)
+        }
+        _ => bail!("inbound connection is not expected in this mode"),
+    };
+    let session = timeout(
+        DIRECT_HANDSHAKE_TIMEOUT,
+        accept_noise(&mut stream, identity, expected.as_ref(), &prologue),
+    )
+    .await
+    .context("Noise handshake timeout")??;
+    Ok(Acquired {
+        stream,
+        channel: session.channel,
+        remote_static: session.remote_static,
+        handshake_hash: session.handshake_hash,
+    })
+}
+
+async fn dial_connection(
+    mode: &DirectMode,
+    net: &Net,
+    identity: &Identity,
+    pinned: Option<[u8; 32]>,
+) -> Result<Acquired> {
+    let (host, port, token, prologue, expected) = match mode {
+        DirectMode::CodeDial {
+            host,
+            port,
+            expected_remote,
+            prologue,
+        } => (
+            host.as_str(),
+            *port,
+            None,
+            *prologue,
+            Some(*expected_remote),
+        ),
+        DirectMode::InviteDial {
+            host,
+            port,
+            token,
+            prologue,
+            expected_remote,
+        } => (
+            host.as_str(),
+            *port,
+            Some(token.as_str()),
+            *prologue,
+            pinned.or(*expected_remote),
+        ),
+        _ => bail!("outbound connection is not expected in this mode"),
+    };
+    let mut stream = timeout(DIRECT_HANDSHAKE_TIMEOUT, net.connect(host, port))
+        .await
+        .context("connect timeout")??;
+    if let Some(token) = token {
+        timeout(Duration::from_secs(10), client_auth(&mut stream, token))
+            .await
+            .context("AUTH timeout")??;
+    }
+    let session = timeout(
+        DIRECT_HANDSHAKE_TIMEOUT,
+        dial_noise(&mut stream, identity, expected.as_ref(), &prologue),
+    )
+    .await
+    .context("Noise handshake timeout")??;
+    Ok(Acquired {
+        stream,
+        channel: session.channel,
+        remote_static: session.remote_static,
+        handshake_hash: session.handshake_hash,
+    })
+}
+
+async fn run_direct(
+    chat_id: &str,
+    identity: Identity,
+    net: Net,
+    listener: Option<TcpListener>,
+    mode: DirectMode,
+    mut cmd_rx: UnboundedReceiver<ChatTaskCommand>,
+    tx: &UnboundedSender<InternalEvent>,
+) -> Result<()> {
+    let can_dial = matches!(
+        mode,
+        DirectMode::CodeDial { .. } | DirectMode::InviteDial { .. }
+    );
+    let is_invite = matches!(
+        mode,
+        DirectMode::InviteListen { .. } | DirectMode::InviteDial { .. }
+    );
+    let mut pinned: Option<[u8; 32]> = match &mode {
+        DirectMode::CodeListen {
+            expected_remote, ..
+        }
+        | DirectMode::CodeDial {
+            expected_remote, ..
+        } => Some(*expected_remote),
+        DirectMode::InviteDial {
+            expected_remote, ..
+        } => *expected_remote,
+        DirectMode::InviteListen { .. } => None,
+    };
+    let mut unacked: VecDeque<ChatMessage> = VecDeque::new();
+    let mut first_connect = true;
+    let mut dial_interval = tokio::time::interval(DIRECT_RETRY_INTERVAL);
+    dial_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Skip the immediate first tick; we want the first dial after a short delay
+    // so the listener side has time to subscribe to its onion service.
+    dial_interval.tick().await;
+
+    loop {
+        // ---- Offline / waiting for a connection --------------------------------
+        let acquired: Acquired = loop {
+            tokio::select! {
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(ChatTaskCommand::SendText { id, body }) => {
+                            unacked.push_back(ChatMessage::Text { id, body });
+                        }
+                        None => return Ok(()),
+                        Some(ChatTaskCommand::ConfirmSas(_)) => {}
+                    }
+                }
+                accepted = accept_any(listener.as_ref()) => {
+                    match accepted {
+                        Ok((tcp, _)) => {
+                            match accept_connection(tcp, &mode, &identity, pinned).await {
+                                Ok(acquired) => break acquired,
+                                Err(err) => {
+                                    tracing::debug!(chat_id, error = %format!("{err:#}"), "inbound direct connection rejected");
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            tracing::debug!(chat_id, error = %err, "accept failed");
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
+                    }
+                }
+                _ = dial_interval.tick(), if can_dial => {
+                    match dial_connection(&mode, &net, &identity, pinned).await {
+                        Ok(acquired) => break acquired,
+                        Err(err) => {
+                            tracing::debug!(chat_id, error = %format!("{err:#}"), "dial attempt failed");
+                        }
+                    }
+                }
+            }
+        };
+
+        // Pin the remote key on first invite connection (TOFU) and remember it.
+        if pinned.is_none() {
+            pinned = Some(acquired.remote_static);
+        } else if pinned != Some(acquired.remote_static) {
+            tracing::warn!(chat_id, "remote static key changed; dropping connection");
+            update(
+                tx,
+                chat_id,
+                ChatUpdate::Phase {
+                    phase: ChatPhase::Offline,
+                    status_text: "Ключ собеседника изменился — соединение отклонено".to_string(),
+                },
+            );
+            continue;
+        }
+        if is_invite {
+            update(
+                tx,
+                chat_id,
+                ChatUpdate::SafetyCode {
+                    code: format_sas(&acquired.handshake_hash),
+                },
+            );
+        }
+
+        let Acquired {
+            stream,
+            mut channel,
+            ..
+        } = acquired;
+        let (mut read_half, mut write_half) = tokio::io::split(stream);
+        let (frame_tx, mut frame_rx) = unbounded_channel::<std::result::Result<Vec<u8>, String>>();
+        let reader = tokio::spawn(async move {
+            loop {
+                match read_frame(&mut read_half, DIRECT_FRAME_MAX).await {
+                    Ok(frame) => {
+                        if frame_tx.send(Ok(frame)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = frame_tx.send(Err(err.to_string()));
+                        break;
+                    }
+                }
+            }
+        });
+
+        update(
+            tx,
+            chat_id,
+            ChatUpdate::Phase {
+                phase: ChatPhase::Online,
+                status_text: if first_connect {
+                    "P2P-соединение установлено".to_string()
+                } else {
+                    "P2P-соединение восстановлено".to_string()
+                },
+            },
+        );
+        first_connect = false;
+
+        // Flush messages queued while offline (and unacknowledged ones after a reconnect).
+        let mut sent_ids = Vec::new();
+        let mut write_failed: Option<String> = None;
+        for msg in unacked.iter() {
+            let id = match msg {
+                ChatMessage::Text { id, .. } => id.clone(),
+                _ => continue,
+            };
+            let data = match serde_json::to_vec(msg) {
+                Ok(data) => data,
+                Err(err) => {
+                    write_failed = Some(format!("сериализация: {err}"));
+                    break;
+                }
+            };
+            let sealed = match channel.seal(&data) {
+                Ok(sealed) => sealed,
+                Err(err) => {
+                    write_failed = Some(format!("шифрование: {err}"));
+                    break;
+                }
+            };
+            if let Err(err) = write_frame(&mut write_half, &sealed).await {
+                write_failed = Some(format!("отправка: {err}"));
+                break;
+            }
+            sent_ids.push(id);
+        }
+        if !sent_ids.is_empty() {
+            update(tx, chat_id, ChatUpdate::Sent { ids: sent_ids });
+        }
+
+        // ---- Connected loop -----------------------------------------------------
+        let mut disconnect: Option<String> = write_failed;
+        while disconnect.is_none() {
+            tokio::select! {
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(ChatTaskCommand::SendText { id, body }) => {
+                            let msg = ChatMessage::Text { id: id.clone(), body };
+                            let data = match serde_json::to_vec(&msg) {
+                                Ok(data) => data,
+                                Err(err) => { disconnect = Some(format!("сериализация: {err}")); continue; }
+                            };
+                            let sealed = match channel.seal(&data) {
+                                Ok(sealed) => sealed,
+                                Err(err) => { disconnect = Some(format!("шифрование: {err}")); continue; }
+                            };
+                            if let Err(err) = write_frame(&mut write_half, &sealed).await {
+                                disconnect = Some(format!("отправка: {err}"));
+                                // Keep the message so it is retried after reconnecting.
+                                unacked.push_back(msg);
+                                continue;
+                            }
+                            unacked.push_back(msg);
+                            update(tx, chat_id, ChatUpdate::Sent { ids: vec![id] });
+                        }
+                        None => {
+                            reader.abort();
+                            return Ok(());
+                        }
+                        Some(ChatTaskCommand::ConfirmSas(_)) => {}
+                    }
+                }
+                frame = frame_rx.recv() => {
+                    match frame {
+                        Some(Ok(sealed)) => {
+                            let plain = match channel.open(&sealed) {
+                                Ok(plain) => plain,
+                                Err(err) => { disconnect = Some(format!("расшифровка: {err}")); continue; }
+                            };
+                            let msg: ChatMessage = match serde_json::from_slice(&plain) {
+                                Ok(msg) => msg,
+                                Err(err) => { disconnect = Some(format!("формат сообщения: {err}")); continue; }
+                            };
+                            match msg {
+                                ChatMessage::Text { id, body } => {
+                                    update(tx, chat_id, ChatUpdate::PeerText { id: id.clone(), body });
+                                    let ack = ChatMessage::Ack { id };
+                                    if let Ok(data) = serde_json::to_vec(&ack)
+                                        && let Ok(sealed) = channel.seal(&data)
+                                        && write_frame(&mut write_half, &sealed).await.is_err()
+                                    {
+                                        disconnect = Some(
+                                            "не удалось отправить подтверждение".to_string(),
+                                        );
+                                    }
+                                }
+                                ChatMessage::Ack { id } => {
+                                    unacked.retain(|m| !matches!(m, ChatMessage::Text { id: mid, .. } if *mid == id));
+                                    update(tx, chat_id, ChatUpdate::Acked { id });
+                                }
+                                ChatMessage::Ping => {
+                                    if let Ok(data) = serde_json::to_vec(&ChatMessage::Pong)
+                                        && let Ok(sealed) = channel.seal(&data)
+                                    {
+                                        let _ = write_frame(&mut write_half, &sealed).await;
+                                    }
+                                }
+                                ChatMessage::Pong => {}
+                            }
+                        }
+                        Some(Err(err)) => disconnect = Some(err),
+                        None => disconnect = Some("соединение закрыто собеседником".to_string()),
+                    }
+                }
+            }
+        }
+        reader.abort();
+        let reason = disconnect.unwrap_or_else(|| "соединение потеряно".to_string());
+        tracing::debug!(chat_id, reason = %reason, "direct connection closed; retrying");
+        update(
+            tx,
+            chat_id,
+            ChatUpdate::Phase {
+                phase: ChatPhase::Offline,
+                status_text: format!("Соединение потеряно ({reason}). Повторное подключение…"),
+            },
+        );
+    }
+}
+
+fn random_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    rand::rngs::OsRng.fill_bytes(&mut buf);
+    let mut out = String::with_capacity(bytes * 2);
+    for byte in buf {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Parse an invite URI. In `--local` development mode a loopback host
+/// (`127.0.0.1:<port>`) is accepted; otherwise core's strict `.onion` parser is used.
+fn parse_invite_for_net(net: &Net, raw: &str) -> Result<Invite> {
+    if !net.is_local() {
+        return Ok(Invite::parse(raw)?);
+    }
+    let rest = raw
+        .strip_prefix("gutternet://invite/v1/")
+        .ok_or_else(|| anyhow!("expected gutternet://invite/v1/<host>:<port>/<token>"))?;
+    let (authority, token) = rest
+        .split_once('/')
+        .ok_or_else(|| anyhow!("missing invite token"))?;
+    let (host, port) = authority
+        .rsplit_once(':')
+        .ok_or_else(|| anyhow!("missing invite port"))?;
+    if host != "127.0.0.1" && host != "localhost" {
+        bail!("local-mode invite must point to loopback (got {host})");
+    }
+    let port: u16 = port.parse().context("invalid invite port")?;
+    if port == 0
+        || token.is_empty()
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        bail!("invalid invite token");
+    }
+    Ok(Invite {
+        onion_address: host.to_string(),
+        port,
+        token: token.to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_invite_roundtrip() {
+        let token = generate_invite_token();
+        let raw = format!("gutternet://invite/v1/127.0.0.1:4242/{token}");
+        let invite = parse_invite_for_net(&Net::Local, &raw).unwrap();
+        assert_eq!(invite.onion_address, "127.0.0.1");
+        assert_eq!(invite.port, 4242);
+        assert_eq!(invite.token, token);
+    }
+
+    #[test]
+    fn local_invite_rejects_non_loopback_and_garbage() {
+        let token = generate_invite_token();
+        let remote = format!("gutternet://invite/v1/evil.example:4242/{token}");
+        assert!(parse_invite_for_net(&Net::Local, &remote).is_err());
+        assert!(parse_invite_for_net(&Net::Local, "http://example").is_err());
+        assert!(parse_invite_for_net(&Net::Local, "gutternet://invite/v1/127.0.0.1:0/x").is_err());
+    }
+
+    #[test]
+    fn random_hex_has_expected_length_and_chars() {
+        let id = random_hex(8);
+        assert_eq!(id.len(), 16);
+        assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(id, random_hex(8));
+    }
+
+    #[test]
+    fn token_comparison_is_exact() {
+        assert!(token_matches("abc", "abc"));
+        assert!(!token_matches("abc", "abd"));
+        assert!(!token_matches("abc", "ab"));
+    }
+}
