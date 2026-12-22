@@ -10,7 +10,7 @@ The protocol is a working draft ([`docs/PROTOCOL.md`](docs/PROTOCOL.md)). The cl
 
 - **Pre-alpha, no releases, no external security audit.** The wire format, on-disk format and CLI may change without notice.
 - **Implemented and tested:** `gt-core` (pairing codes, framing, SPAKE2, sealed hello, SAS, Noise XX channel, invites), `gt-relay` (relay server/client), `gt-store` (encrypted vault crate), `gt-tor` (isolated C Tor child process, SOCKS5, ephemeral v3 onion services via Tor's ControlPort), and `gt-app` (OpenTUI frontend, async backend, CLI).
-- **Not yet wired or shipped:** the vault/persistent pins/history in `gt-app`, a default public relay (`DEFAULT_RELAY` is `None`), bundled Tor runtime in releases, a video-free OpenTUI native build, app/UI tests, and end-to-end Tor tests in CI.
+- **Not yet wired or shipped:** the vault/persistent pins/history in `gt-app`, a default public relay (`DEFAULT_RELAY` is `None`), bundled Tor runtime in releases, a video-free OpenTUI native build, automated UI/end-to-end tests, and end-to-end Tor tests in CI.
 - **Design target for v1:** 1:1 text chat, both peers online, Linux x86_64 first.
 - **Planned, not in v1:** offline delivery / store-and-forward mailboxes, file transfer, group chats, multi-device support, post-quantum hybrids, Tor client authorization for chat onion services, bridges UI, cover traffic.
 - The code-word flow uses SPAKE2 and a manually compared SAS; the invite flow skips SPAKE2 and relies on a secret onion address plus a one-time token. See [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) for the boundaries.
@@ -133,7 +133,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-The real-Tor test is marked ignored because it needs a `tor` binary and Tor network access (`cargo test -p gt-tor --test real_tor -- --ignored`). The CI workflow runs fmt, clippy and the default test suite; app/UI tests are not written yet.
+The real-Tor test is marked ignored because it needs a `tor` binary and Tor network access (`cargo test -p gt-tor --test real_tor -- --ignored`). The CI workflow runs fmt, clippy and the default test suite; automated UI and end-to-end tests are not written yet (`gt-app` has only a few unit tests).
 
 ## Documentation
 
@@ -143,6 +143,7 @@ The real-Tor test is marked ignored because it needs a `tor` binary and Tor netw
 - [`docs/ROADMAP.md`](docs/ROADMAP.md) — current MVP scope and later work.
 - [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) — running a public rendezvous relay.
 - [`docs/adr/`](docs/adr/) — accepted design decisions (OpenTUI, Tor backend, crypto stack).
+- [`AGENTS.md`](AGENTS.md) — compact repository map, invariants and reading guide for AI agents and new contributors.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — build, style, tests, DCO and review process.
 - [`SECURITY.md`](SECURITY.md) — how to report vulnerabilities privately.
 
