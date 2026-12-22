@@ -1,0 +1,7 @@
+# Add to /etc/tor/torrc (or a drop-in under /etc/tor/torrc.d/).
+# The directory must be owned by the user Tor runs as (often debian-tor) and mode 0700.
+# After restarting Tor, the public relay address is in:
+#   /var/lib/tor/gutternet-relay/hostname
+HiddenServiceDir /var/lib/tor/gutternet-relay/
+HiddenServiceVersion 3
+HiddenServicePort 80 127.0.0.1:7777
