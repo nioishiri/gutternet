@@ -9,8 +9,8 @@ when your task needs them. Do not read every document in `docs/` up front.
 - **Status:** pre-alpha, **unaudited**. Never describe it as secure, anonymous by
   default, production-ready, or audited. The encrypted vault is wired into `gt-app`
   for verified contacts, pins, keys and optional history; a single best-effort
-  public onion relay is baked in as `DEFAULT_RELAY`, but release packaging and
-  key-change recovery UI are still missing.
+  public onion relay is baked in as `DEFAULT_RELAY`, but release packaging,
+  passphrase rekey and localization are still missing.
 - **Stack:** Rust (edition 2024, MSRV 1.88), official OpenTUI 0.9.19 Rust crates
   (native Zig renderer, no JavaScript), isolated C Tor 0.4.9.x child process,
   SPAKE2, Noise XX, XChaCha20-Poly1305, Argon2id.
@@ -74,8 +74,8 @@ crates/
     create/unlock/Vault::{path,save} (Argon2id once, cached key + fresh nonce per save)
   gt-app/     binary `gutternet`: OpenTUI frontend + async backend + vault integration
     main.rs      CLI (--relay, --local, --tor-bin, --data-dir, --bootstrap-timeout-secs, --ephemeral, --history)
-    ui.rs        OpenTUI widgets, panels, key handling, vault setup/unlock prompts, ChatView rendering
-    backend.rs   actor: Tor startup, vault lifecycle, restore/reconnect, per-chat tasks, direct supervisor
+    ui.rs        OpenTUI widgets, panels, key handling, vault setup/unlock prompts, key-mismatch reset/confirmation panels, ChatView rendering
+    backend.rs   actor: Tor startup, vault lifecycle, restore/reconnect, per-chat tasks, key-mismatch reset, direct supervisor
     storage.rs   versioned AppState/SavedChat JSON payload, validation, restore views, ContactInfo
     net.rs       Net::{Tor,Local}, RelayTarget parsing, BoxStream transport abstraction
     model.rs     UiCommand, BackendEvent, ChatView, ChatPhase, DeliveryStatus, VaultView
@@ -127,7 +127,11 @@ instead of reading them whole. For large files, `rg` for the symbol first.
   run Argon2id once and `Vault::save` reuses the cached key with a fresh 24-byte nonce.
   Never persist pairing codes, invite tokens, unfinished pairing sessions or the outbox.
   Verified contacts restore on unlock and reconnect without relay/code/token/`AUTH`;
-  changed peer keys are rejected across restarts (`IdentityMismatch`), no reset UI yet.
+  changed peer keys are rejected across restarts (`IdentityMismatch`). Only an explicit
+  two-step user-confirmed reset removes the saved contact, pin, per-chat keys, onion
+  descriptor, prologue and saved history from the vault (stopping the chat task); it
+  requires fresh pairing and a new SAS/safety-code check. Never silently re-pin a
+  changed peer key.
 - `PeerHello` allows a non-`.onion` host (needed for `--local` 127.0.0.1); `Invite`
   validates a strict 56-char v3 `.onion` + port + token.
 - Relay: only pairs by 6-digit slot and forwards opaque frames; no payload parsing,
@@ -148,9 +152,11 @@ instead of reading them whole. For large files, `rg` for the symbol first.
 ## Current gaps (do not assume these exist)
 
 - Vault integration exists: verified contacts/pins/keys and optional `--history` persist
-  in `<data-dir>/vault.json.enc`; `--ephemeral` keeps everything in memory. Still missing:
-  key-change reset/recovery UX (changed keys are rejected with no reset UI), passphrase
-  rekey/change, and localization.
+  in `<data-dir>/vault.json.enc`; `--ephemeral` keeps everything in memory. A changed
+  peer key is rejected and can only be cleared via the explicit two-step reset UI
+  (deletes the saved contact/pin/keys/onion descriptor/history, then requires fresh
+  pairing and SAS/safety-code check). Still missing: passphrase rekey/change and
+  localization.
 - Pairing codes, invite tokens, unfinished sessions and the in-memory outbox are never
   persisted; restored chats do not retransmit the outbox.
 - Default public onion relay is deployed and baked in (`DEFAULT_RELAY`); it is a
@@ -162,9 +168,10 @@ instead of reading them whole. For large files, `rg` for the symbol first.
   verified against a live tor process; local `--local` E2E (including restart reconnect
   with history) was exercised manually.
 - No offline store-and-forward, files, groups, multi-device, PQ, Tor client auth, or bridges UI.
-- No automated UI tests or real Tor E2E in CI; `gt-app` has 13 unit tests (relay
-  parsing, storage, validation, local saved-contact reconnect/changed-key rejection)
-  and `gt-store` has 20. CI runs fmt, clippy and the default test suite on GitHub Actions.
+- No automated UI tests or real Tor E2E in CI; `gt-app` has 16 unit tests (relay
+  parsing, storage, validation, chat removal, local saved-contact reconnect/changed-key
+  rejection, key-mismatch reset guard/task abort/vault removal) and `gt-store` has 20.
+  CI runs fmt, clippy and the default test suite on GitHub Actions.
 - GitHub tasks: #2 vault wiring is implemented in tree; #1 public relay + `DEFAULT_RELAY`
   is deployed and baked in tree; still open: #3 real Tor E2E and bridges, #4 out-of-box
   packaging, #5 offline mailbox + ratchet, #6 tests/l10n/UX.

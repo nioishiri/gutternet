@@ -47,6 +47,9 @@ pub enum UiCommand {
     ConfirmSas { chat_id: String, accept: bool },
     /// Queue a text message for a chat.
     SendText { chat_id: String, body: String },
+    /// Forget a saved contact whose pinned key changed and its history, so the
+    /// user can pair again from scratch with a new code or invite.
+    ResetContact { chat_id: String },
     /// Unlock an existing encrypted local vault.
     UnlockVault { passphrase: Passphrase },
     /// Create a new encrypted local vault with the given passphrase.
@@ -169,6 +172,9 @@ pub struct ChatView {
     pub mode: ChatMode,
     pub phase: ChatPhase,
     pub status_text: String,
+    /// True while a pinned peer key mismatch blocks this chat and the user may
+    /// deliberately reset the saved contact.
+    pub key_mismatch: bool,
     /// Pairing code generated/entered for `ChatMode::Code` (secret; shown locally to the user).
     pub code: Option<String>,
     /// Invite URI for `ChatMode::InviteHost`.

@@ -50,6 +50,14 @@ impl AppState {
         }
     }
 
+    /// Remove a saved chat (contact, pin, keys, onion descriptor and stored
+    /// history). Returns `true` if an entry was removed.
+    pub fn remove_chat(&mut self, chat_id: &str) -> bool {
+        let before = self.chats.len();
+        self.chats.retain(|chat| chat.id != chat_id);
+        self.chats.len() != before
+    }
+
     /// Validate structural invariants before using the state after unlock.
     pub fn validate(&self) -> Result<()> {
         if self.version != APP_STATE_VERSION {
@@ -281,6 +289,7 @@ impl SavedChat {
             mode: self.mode,
             phase: ChatPhase::Offline,
             status_text,
+            key_mismatch: false,
             code: None,
             invite: None,
             sas: None,
@@ -356,6 +365,20 @@ mod tests {
         let debug = format!("{state:?}");
         assert!(!debug.contains("[7, 7"));
         assert!(!debug.contains("привет"));
+    }
+
+    #[test]
+    fn removing_a_chat_updates_state() {
+        let mut state = AppState {
+            version: APP_STATE_VERSION,
+            chats: vec![sample_saved(SavedRole::Listener)],
+        };
+        assert!(!state.remove_chat("missing"));
+        assert_eq!(state.chats.len(), 1);
+        assert!(state.remove_chat("chat-1"));
+        assert!(state.chats.is_empty());
+        state.validate().unwrap();
+        assert!(!state.remove_chat("chat-1"));
     }
 
     #[test]

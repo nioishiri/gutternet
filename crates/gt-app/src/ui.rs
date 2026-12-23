@@ -26,6 +26,8 @@ enum Panel {
     Invite,
     Sas,
     Chat,
+    KeyMismatch,
+    ResetConfirm,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +65,8 @@ struct UiState {
     focused_panel: Option<Panel>,
     focused_chat: Option<String>,
     last_sas_key: Option<(String, String)>,
+    /// Chat id waiting for the second confirmation before resetting its pin.
+    confirm_reset_chat: Option<String>,
 }
 
 #[derive(Clone)]
@@ -97,6 +101,10 @@ struct Widgets {
     sas_panel: View,
     sas_code: Text,
     sas_select: Select,
+    mismatch_panel: View,
+    mismatch_select: Select,
+    reset_confirm_panel: View,
+    reset_confirm_select: Select,
     chat_panel: View,
     chat_header: Text,
     chat_status: Text,
@@ -137,6 +145,7 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
         focused_panel: None,
         focused_chat: None,
         last_sas_key: None,
+        confirm_reset_chat: None,
     }));
 
     // ---- Header -----------------------------------------------------------
@@ -372,6 +381,80 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
         .child(&sas_hint)
         .child(&sas_select);
 
+    // ---- Key-change recovery panels --------------------------------------
+    let mismatch_title = Text::new(&app, "Ключ собеседника изменился")
+        .fg(theme.error)
+        .bold();
+    let mismatch_text = Text::new(
+        &app,
+        "Пин не совпадает с ключом собеседника: соединение отклонено, новый ключ не доверяется. Это переустановка приложения или вмешательство. Сброс удалит контакт, ключи, onion-сервис и историю (в хранилище — если чат сохранён); затем нужно заново спариться и сверить код.",
+    )
+    .fg(theme.foreground)
+    .wrap(WrapMode::Word);
+    let mismatch_select = Select::new(&app)
+        .options([
+            SelectOption::new(
+                "Сбросить ключ и спариться заново",
+                "Удалить сохранённый контакт и историю",
+            ),
+            SelectOption::new("Оставить как есть", "Чат останется отключённым"),
+        ])
+        .show_description(false)
+        .grow(1.0);
+    let mismatch_panel = View::new(&app)
+        .grow(1.0)
+        .gap(1)
+        .padding_x(2)
+        .padding_y(1)
+        .child(
+            &View::new(&app)
+                .grow(1.0)
+                .border(BorderStyle::Rounded)
+                .border_color(theme.error)
+                .title(" Смена ключа ")
+                .padding_x(2)
+                .padding_y(1)
+                .gap(1)
+                .child(&mismatch_title)
+                .child(&mismatch_text)
+                .child(&mismatch_select),
+        );
+
+    let reset_confirm_title = Text::new(&app, "Подтвердите сброс ключа")
+        .fg(theme.error)
+        .bold();
+    let reset_confirm_text = Text::new(
+        &app,
+        "Будут удалены данные этого чата в текущей сессии и в хранилище (если чат сохранён): контакт, пин, ключи, onion-сервис и история. Затем нужно заново спариться и сверить код безопасности. Продолжить?",
+    )
+    .fg(theme.foreground)
+    .wrap(WrapMode::Word);
+    let reset_confirm_select = Select::new(&app)
+        .options([
+            SelectOption::new("Нет, вернуться", "Ничего не менять"),
+            SelectOption::new("Да, удалить контакт и историю", ""),
+        ])
+        .show_description(false)
+        .grow(1.0);
+    let reset_confirm_panel = View::new(&app)
+        .grow(1.0)
+        .gap(1)
+        .padding_x(2)
+        .padding_y(1)
+        .child(
+            &View::new(&app)
+                .grow(1.0)
+                .border(BorderStyle::Rounded)
+                .border_color(theme.error)
+                .title(" Подтверждение ")
+                .padding_x(2)
+                .padding_y(1)
+                .gap(1)
+                .child(&reset_confirm_title)
+                .child(&reset_confirm_text)
+                .child(&reset_confirm_select),
+        );
+
     // ---- Chat panel -------------------------------------------------------
     let chat_header = Text::new(&app, "").fg(theme.accent).bold();
     let chat_status = Text::new(&app, "").fg(theme.warning);
@@ -430,6 +513,8 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
         .child(&code_panel)
         .child(&invite_panel)
         .child(&sas_panel)
+        .child(&mismatch_panel)
+        .child(&reset_confirm_panel)
         .child(&chat_panel);
 
     app.root()
@@ -485,6 +570,10 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
         sas_panel,
         sas_code,
         sas_select,
+        mismatch_panel,
+        mismatch_select,
+        reset_confirm_panel,
+        reset_confirm_select,
         chat_panel,
         chat_header,
         chat_status,
@@ -545,6 +634,11 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
                         && !s.chats.iter().any(|c| &c.id == active)
                     {
                         s.active_chat = None;
+                    }
+                    if let Some(confirm) = &s.confirm_reset_chat
+                        && !s.chats.iter().any(|c| &c.id == confirm && c.key_mismatch)
+                    {
+                        s.confirm_reset_chat = None;
                     }
                 }
                 refresh_ui(&app, &widgets, &state);
@@ -693,12 +787,64 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
         move |_cx, index, _option| {
             let chat_id = state.borrow().chats.get(index).map(|c| c.id.clone());
             if let Some(chat_id) = chat_id {
-                state.borrow_mut().active_chat = Some(chat_id);
+                {
+                    let mut s = state.borrow_mut();
+                    s.active_chat = Some(chat_id);
+                    s.confirm_reset_chat = None;
+                }
                 refresh_ui(&app, &widgets, &state);
-                if state.borrow().panel == Panel::Chat {
-                    widgets.msg_input.focus();
+                let panel = state.borrow().panel;
+                match panel {
+                    Panel::Chat => widgets.msg_input.focus(),
+                    Panel::KeyMismatch => widgets.mismatch_select.focus(),
+                    Panel::ResetConfirm => widgets.reset_confirm_select.focus(),
+                    _ => {}
                 }
             }
+        }
+    });
+
+    // Key-mismatch choice: the destructive reset only opens a confirmation step.
+    widgets.mismatch_select.on_select({
+        let (app, widgets, state) = (app.clone(), widgets.clone(), state.clone());
+        move |_cx, index, _option| {
+            let Some(chat_id) = state.borrow().active_chat.clone() else {
+                return;
+            };
+            {
+                let mut s = state.borrow_mut();
+                match index {
+                    0 => s.confirm_reset_chat = Some(chat_id),
+                    1 => {
+                        s.active_chat = None;
+                        s.confirm_reset_chat = None;
+                    }
+                    _ => return,
+                }
+            }
+            refresh_ui(&app, &widgets, &state);
+        }
+    });
+
+    // Second, explicit confirmation before forgetting the contact and its history.
+    widgets.reset_confirm_select.on_select({
+        let (app, widgets, state, cmd_tx) =
+            (app.clone(), widgets.clone(), state.clone(), cmd_tx.clone());
+        move |_cx, index, _option| {
+            let Some(chat_id) = state.borrow().active_chat.clone() else {
+                return;
+            };
+            {
+                let mut s = state.borrow_mut();
+                s.confirm_reset_chat = None;
+                if index == 1 {
+                    s.active_chat = None;
+                }
+            }
+            if index == 1 {
+                let _ = cmd_tx.send(UiCommand::ResetContact { chat_id });
+            }
+            refresh_ui(&app, &widgets, &state);
         }
     });
 
@@ -773,6 +919,7 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
                     let mut s = state.borrow_mut();
                     if s.panel != Panel::Sas {
                         s.active_chat = None;
+                        s.confirm_reset_chat = None;
                         s.panel = Panel::Welcome;
                     }
                 }
@@ -797,6 +944,7 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
                         changed = true;
                     } else if s.active_chat.is_some() {
                         s.active_chat = None;
+                        s.confirm_reset_chat = None;
                         s.panel = Panel::Welcome;
                         changed = true;
                     }
@@ -983,6 +1131,7 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
         active_id,
         current_panel,
         relay,
+        confirm_reset_chat,
     ) = {
         let s = state.borrow();
         (
@@ -996,6 +1145,7 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
             s.active_chat.clone(),
             s.panel,
             s.relay.clone(),
+            s.confirm_reset_chat.clone(),
         )
     };
     let vault_active = !matches!(vault, VaultView::Unlocked { .. });
@@ -1069,6 +1219,13 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
                     Panel::Welcome
                 }
             }
+            Some(chat) if chat.key_mismatch => {
+                if confirm_reset_chat.as_deref() == Some(chat.id.as_str()) {
+                    Panel::ResetConfirm
+                } else {
+                    Panel::KeyMismatch
+                }
+            }
             Some(chat) => match chat.phase {
                 ChatPhase::WaitingPeer => {
                     if chat.invite.is_some() {
@@ -1091,6 +1248,10 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
     w.code_panel.visible(desired_panel == Panel::CodeStatus);
     w.invite_panel.visible(desired_panel == Panel::Invite);
     w.sas_panel.visible(desired_panel == Panel::Sas);
+    w.mismatch_panel
+        .visible(desired_panel == Panel::KeyMismatch);
+    w.reset_confirm_panel
+        .visible(desired_panel == Panel::ResetConfirm);
     w.chat_panel.visible(desired_panel == Panel::Chat);
 
     // Fill the visible panel.
@@ -1334,6 +1495,16 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
                     .set_text(format!("{}: {}", chat.phase.label(), chat.status_text));
             }
         }
+        Panel::KeyMismatch => {
+            if current_panel != Panel::KeyMismatch {
+                w.mismatch_select.select(0);
+            }
+        }
+        Panel::ResetConfirm => {
+            if current_panel != Panel::ResetConfirm {
+                w.reset_confirm_select.select(0);
+            }
+        }
         Panel::Input | Panel::Welcome => {}
     }
 
@@ -1354,6 +1525,8 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
             Panel::Input => w.text_input.focus(),
             Panel::Sas => w.sas_select.focus(),
             Panel::Chat => w.msg_input.focus(),
+            Panel::KeyMismatch => w.mismatch_select.focus(),
+            Panel::ResetConfirm => w.reset_confirm_select.focus(),
             Panel::CodeStatus | Panel::Invite => {
                 if sidebar_has_chats {
                     w.sidebar_select.focus();

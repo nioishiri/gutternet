@@ -90,6 +90,7 @@ After rendezvous (or invite import), both peers run an onion service for the cha
   - `{"type":"text","id":"<uuid/random hex>","body":"..."}`
   - `{"type":"ack","id":"<same id>"}`
   - `{"type":"ping"}` / `{"type":"pong"}`
+- The app caps text message `body` at 4000 characters; there is no fragmentation layer in v1.
 - Each message is acknowledged by `ack`. The app keeps an outbox until ack arrives.
 - No chat traffic goes through the relay. There is no relay fallback in v1.
 
@@ -107,7 +108,8 @@ After the first successful Noise XX handshake and pin check in either code-word 
 - A saved listener binds a fresh loopback port and republishes the **same** v3 onion address using the saved private key (in `--local`, it binds the saved loopback port instead), then runs Noise XX as responder with the saved pin as the expected remote key and the saved prologue.
 - A saved dialer connects to the saved peer host:port and runs Noise XX as initiator with the saved pin and saved prologue.
 - Saved-contact reconnect uses **no relay**, no pairing code, no invite token, and no `AUTH` line. The prologue (derived from the token in invite mode) is stored encrypted in the vault; the token itself is not stored.
-- A changed peer key is rejected across restarts: the Noise handshake returns `IdentityMismatch` against the saved pin, the chat stays offline, and shows `Ключ собеседника изменился — соединение отклонено` (a warning is emitted once per mismatch streak). There is no deliberate reset-pin or recovery UI yet.
+- A changed peer key is rejected across restarts: the Noise handshake returns `IdentityMismatch` against the saved pin, the chat stays offline, and shows `Ключ собеседника изменился — соединение отклонено` (a warning is emitted once per mismatch streak).
+- While the mismatch is active, the UI offers an explicit two-step reset: the panel `Ключ собеседника изменился` offers `Сбросить ключ и спариться заново`, which opens a second confirmation panel warning that the chat's saved contact, pin, per-chat keys, onion service descriptor, prologue and saved history (if present in the vault) will be deleted. On confirmation the backend aborts the chat task, removes the chat from the current session and, if it was persisted, removes the `SavedChat` from `AppState` and saves the vault; it then sends a notice and the chat disappears. In `--ephemeral` mode or for an unsaved chat only the in-memory chat is dropped. The new peer key is never silently re-pinned or trusted: the user must create a new pairing code or invite and verify the SAS/safety code again.
 
 ## 5. Invite mode
 

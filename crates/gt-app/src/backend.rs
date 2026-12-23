@@ -13,7 +13,7 @@ use rand::RngCore;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::timeout;
 
 use gt_core::{
@@ -130,6 +130,7 @@ enum ChatUpdate {
         ids: Vec<String>,
     },
     Contact(ContactInfo),
+    KeyMismatch,
 }
 
 enum ChatTaskCommand {
@@ -141,6 +142,8 @@ struct ChatRecord {
     view: ChatView,
     task_tx: UnboundedSender<ChatTaskCommand>,
     seen_messages: HashSet<String>,
+    /// Abort handle for the chat task once it has been spawned.
+    task_abort: Option<AbortHandle>,
 }
 
 struct PendingResume {
@@ -148,6 +151,53 @@ struct PendingResume {
     identity: Identity,
     saved: SavedChat,
     cmd_rx: UnboundedReceiver<ChatTaskCommand>,
+}
+
+struct ContactReset {
+    removed_from_vault: bool,
+    save_error: Option<String>,
+}
+
+/// Remove a chat blocked by a key mismatch, abort its task and forget any
+/// persisted contact. Returns `None` when the chat is unknown or no longer in
+/// the mismatch state.
+fn reset_contact_in_place(
+    chats: &mut Vec<ChatRecord>,
+    pending_resume: &mut Vec<PendingResume>,
+    vault: &mut VaultRuntime,
+    chat_id: &str,
+) -> Option<ContactReset> {
+    let index = chats.iter().position(|chat| chat.view.id == chat_id)?;
+    if !chats[index].view.key_mismatch {
+        return None;
+    }
+    let removed = chats.remove(index);
+    if let Some(abort) = removed.task_abort.as_ref() {
+        abort.abort();
+    }
+    drop(removed);
+    if let Some(pos) = pending_resume
+        .iter()
+        .position(|pending| pending.chat_id == chat_id)
+    {
+        pending_resume.remove(pos);
+    }
+    let (removed_from_vault, save_error) = if let VaultRuntime::Unlocked { vault, state } = vault {
+        if state.remove_chat(chat_id) {
+            match vault.save(state) {
+                Ok(()) => (true, None),
+                Err(err) => (true, Some(err.to_string())),
+            }
+        } else {
+            (false, None)
+        }
+    } else {
+        (false, None)
+    };
+    Some(ContactReset {
+        removed_from_vault,
+        save_error,
+    })
 }
 
 enum VaultRuntime {
@@ -307,6 +357,7 @@ impl Backend {
             UiCommand::ImportInvite(raw) => self.cmd_import_invite(raw).await,
             UiCommand::ConfirmSas { chat_id, accept } => self.cmd_confirm_sas(&chat_id, accept),
             UiCommand::SendText { chat_id, body } => self.cmd_send_text(&chat_id, body),
+            UiCommand::ResetContact { chat_id } => self.cmd_reset_contact(&chat_id),
             UiCommand::UnlockVault { passphrase } => self.cmd_unlock_vault(passphrase).await,
             UiCommand::CreateVault { passphrase } => self.cmd_create_vault(passphrase).await,
             UiCommand::UseEphemeral => self.cmd_use_ephemeral(),
@@ -499,6 +550,7 @@ impl Backend {
                 view,
                 task_tx,
                 seen_messages,
+                task_abort: None,
             });
             if let Some(net) = self.net.clone() {
                 self.spawn_saved_chat(chat_id, identity, saved, net, task_rx);
@@ -529,9 +581,10 @@ impl Backend {
         task_rx: UnboundedReceiver<ChatTaskCommand>,
     ) {
         let tx = self.internal_tx.clone();
+        let task_chat_id = chat_id.clone();
         let handle = tokio::spawn(async move {
             run_chat_task(
-                chat_id,
+                task_chat_id,
                 identity,
                 ChatTaskKind::Saved { saved, net },
                 task_rx,
@@ -539,6 +592,10 @@ impl Backend {
             )
             .await;
         });
+        let abort = handle.abort_handle();
+        if let Some(chat) = self.chats.iter_mut().find(|chat| chat.view.id == chat_id) {
+            chat.task_abort = Some(abort);
+        }
         self.task_handles.push(handle);
     }
 
@@ -660,6 +717,7 @@ impl Backend {
             mode: ChatMode::Code,
             phase: ChatPhase::WaitingPeer,
             status_text: "Ожидание собеседника на relay…".to_string(),
+            key_mismatch: false,
             code: Some(code.display()),
             invite: None,
             sas: None,
@@ -708,6 +766,7 @@ impl Backend {
             mode: ChatMode::Code,
             phase: ChatPhase::WaitingPeer,
             status_text: "Подключение к relay и поиск собеседника…".to_string(),
+            key_mismatch: false,
             code: Some(code.display()),
             invite: None,
             sas: None,
@@ -748,6 +807,7 @@ impl Backend {
             mode: ChatMode::InviteHost,
             phase: ChatPhase::WaitingPeer,
             status_text: "Публикация onion-сервиса…".to_string(),
+            key_mismatch: false,
             code: None,
             invite: None,
             sas: None,
@@ -795,6 +855,7 @@ impl Backend {
             mode: ChatMode::InviteGuest,
             phase: ChatPhase::Connecting,
             status_text: "Подключение по приглашению…".to_string(),
+            key_mismatch: false,
             code: None,
             invite: None,
             sas: None,
@@ -819,6 +880,39 @@ impl Backend {
         } else {
             chat.view.phase = ChatPhase::Closed;
             chat.view.status_text = "Знакомство отменено".to_string();
+        }
+        self.emit_chats();
+    }
+
+    /// Forget a contact that is blocked by a changed peer key. The caller has
+    /// already confirmed the destructive reset in the UI; this only acts while
+    /// the mismatch is still active and aborts the chat task.
+    fn cmd_reset_contact(&mut self, chat_id: &str) {
+        let Some(result) = reset_contact_in_place(
+            &mut self.chats,
+            &mut self.pending_resume,
+            &mut self.vault,
+            chat_id,
+        ) else {
+            return;
+        };
+        if let Some(err) = result.save_error {
+            self.notice(
+                NoticeLevel::Error,
+                format!(
+                    "Контакт удалён из текущей сессии, но не удалось сохранить удаление в хранилище: {err}"
+                ),
+            );
+        } else if result.removed_from_vault {
+            self.notice(
+                NoticeLevel::Info,
+                "Сохранённый контакт удалён. Создайте новый код или приглашение и заново сверьте код безопасности.",
+            );
+        } else {
+            self.notice(
+                NoticeLevel::Info,
+                "Чат удалён из текущей сессии. Создайте новый код или приглашение и заново сверьте код безопасности.",
+            );
         }
         self.emit_chats();
     }
@@ -873,11 +967,13 @@ impl Backend {
         let handle = tokio::spawn(async move {
             run_chat_task(chat_id, identity, kind, task_rx, tx).await;
         });
+        let abort = handle.abort_handle();
         self.task_handles.push(handle);
         self.chats.push(ChatRecord {
             view,
             task_tx,
             seen_messages: HashSet::new(),
+            task_abort: Some(abort),
         });
     }
 
@@ -925,6 +1021,7 @@ impl Backend {
                                 phase: ChatPhase::Offline,
                                 ..
                             }
+                            | ChatUpdate::KeyMismatch
                     );
                 let mut contact_update = None;
                 {
@@ -935,12 +1032,26 @@ impl Backend {
                         ChatUpdate::Phase { phase, status_text } => {
                             chat.view.phase = phase;
                             chat.view.status_text = status_text;
+                            if phase == ChatPhase::Online {
+                                chat.view.key_mismatch = false;
+                            }
                             if phase == ChatPhase::Offline {
                                 for msg in &mut chat.view.messages {
                                     if msg.outgoing && msg.status != Some(DeliveryStatus::Delivered)
                                     {
                                         msg.status = Some(DeliveryStatus::Queued);
                                     }
+                                }
+                            }
+                        }
+                        ChatUpdate::KeyMismatch => {
+                            chat.view.phase = ChatPhase::Offline;
+                            chat.view.status_text =
+                                "Ключ собеседника изменился — соединение отклонено".to_string();
+                            chat.view.key_mismatch = true;
+                            for msg in &mut chat.view.messages {
+                                if msg.outgoing && msg.status != Some(DeliveryStatus::Delivered) {
+                                    msg.status = Some(DeliveryStatus::Queued);
                                 }
                             }
                         }
@@ -1748,14 +1859,7 @@ async fn run_direct(
                                     tracing::debug!(chat_id, error = %format!("{err:#}"), "inbound direct connection rejected");
                                     if is_identity_mismatch(&err) && !key_mismatch_reported {
                                         key_mismatch_reported = true;
-                                        update(
-                                            tx,
-                                            chat_id,
-                                            ChatUpdate::Phase {
-                                                phase: ChatPhase::Offline,
-                                                status_text: "Ключ собеседника изменился — соединение отклонено".to_string(),
-                                            },
-                                        );
+                                        update(tx, chat_id, ChatUpdate::KeyMismatch);
                                     }
                                 }
                             }
@@ -1773,14 +1877,7 @@ async fn run_direct(
                             tracing::debug!(chat_id, error = %format!("{err:#}"), "dial attempt failed");
                             if is_identity_mismatch(&err) && !key_mismatch_reported {
                                 key_mismatch_reported = true;
-                                update(
-                                    tx,
-                                    chat_id,
-                                    ChatUpdate::Phase {
-                                        phase: ChatPhase::Offline,
-                                        status_text: "Ключ собеседника изменился — соединение отклонено".to_string(),
-                                    },
-                                );
+                                update(tx, chat_id, ChatUpdate::KeyMismatch);
                             }
                         }
                     }
@@ -1794,14 +1891,7 @@ async fn run_direct(
             pinned = Some(acquired.remote_static);
         } else if pinned != Some(acquired.remote_static) {
             tracing::warn!(chat_id, "remote static key changed; dropping connection");
-            update(
-                tx,
-                chat_id,
-                ChatUpdate::Phase {
-                    phase: ChatPhase::Offline,
-                    status_text: "Ключ собеседника изменился — соединение отклонено".to_string(),
-                },
-            );
+            update(tx, chat_id, ChatUpdate::KeyMismatch);
             continue;
         }
         if let Some(ctx) = &contact
@@ -2257,6 +2347,158 @@ mod tests {
         };
         assert!(is_identity_mismatch(&dial_err));
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn saved_contact_mismatch_emits_key_mismatch_and_stops_when_reset_drops_task() {
+        let id_a = Identity::generate().unwrap();
+        let id_b = Identity::generate().unwrap();
+        let id_c = Identity::generate().unwrap();
+        let prologue = [11u8; 32];
+        let port = free_loopback_port();
+        let saved = SavedChat {
+            id: "saved-mismatch".into(),
+            title: "Mismatch".into(),
+            mode: ChatMode::InviteHost,
+            role: SavedRole::Listener,
+            identity_private: id_a.private_bytes(),
+            peer_identity: id_b.public_bytes(),
+            peer_host: String::new(),
+            peer_port: 0,
+            prologue,
+            local_onion: Some(SavedOnion {
+                host: "127.0.0.1".into(),
+                advertised_port: port,
+                private_key: None,
+            }),
+            messages: Vec::new(),
+        };
+        let mut state = AppState {
+            version: crate::storage::APP_STATE_VERSION,
+            chats: vec![saved.clone()],
+        };
+        let (tx, mut rx) = unbounded_channel();
+        let (cmd_tx, cmd_rx) = unbounded_channel();
+        let task = tokio::spawn(run_chat_task(
+            "saved-mismatch".into(),
+            id_a.clone(),
+            ChatTaskKind::Saved {
+                saved,
+                net: Net::Local,
+            },
+            cmd_rx,
+            tx,
+        ));
+
+        // Keep dialing with a different key until the saved listener is up.
+        let dialer = tokio::spawn(async move {
+            loop {
+                let _ = dial_connection(
+                    &DirectMode::SavedDial {
+                        host: "127.0.0.1".into(),
+                        port,
+                        expected_remote: id_a.public_bytes(),
+                        prologue,
+                    },
+                    &Net::Local,
+                    &id_c,
+                    Some(id_a.public_bytes()),
+                )
+                .await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+
+        wait_chat_update(&mut rx, |u| matches!(u, ChatUpdate::KeyMismatch)).await;
+        dialer.abort();
+
+        // Reset drops the ChatRecord, which drops `cmd_tx`; the task must stop.
+        drop(cmd_tx);
+        timeout(Duration::from_secs(2), task)
+            .await
+            .expect("chat task did not stop after reset")
+            .expect("chat task panicked");
+        assert!(state.remove_chat("saved-mismatch"));
+        assert!(state.chats.is_empty());
+        state.validate().unwrap();
+    }
+
+    #[tokio::test]
+    async fn reset_contact_requires_mismatch_aborts_task_and_removes_vault_entry() {
+        let id_a = Identity::generate().unwrap();
+        let saved = SavedChat {
+            id: "saved-reset".into(),
+            title: "Reset".into(),
+            mode: ChatMode::InviteHost,
+            role: SavedRole::Listener,
+            identity_private: id_a.private_bytes(),
+            peer_identity: [9u8; 32],
+            peer_host: String::new(),
+            peer_port: 0,
+            prologue: [12u8; 32],
+            local_onion: Some(SavedOnion {
+                host: "127.0.0.1".into(),
+                advertised_port: 41000,
+                private_key: None,
+            }),
+            messages: vec![crate::storage::SavedMessage {
+                id: "m1".into(),
+                outgoing: false,
+                body: "история".into(),
+                status: None,
+            }],
+        };
+
+        // A chat without an active mismatch must not be reset.
+        let (task_tx, _task_rx) = unbounded_channel();
+        let mut chats = vec![ChatRecord {
+            view: saved.to_view(),
+            task_tx,
+            seen_messages: HashSet::new(),
+            task_abort: None,
+        }];
+        let mut pending = Vec::new();
+        let mut ephemeral = VaultRuntime::Ephemeral;
+        assert!(
+            reset_contact_in_place(&mut chats, &mut pending, &mut ephemeral, "saved-reset")
+                .is_none()
+        );
+        assert_eq!(chats.len(), 1);
+
+        // A mismatched saved chat is removed from the vault and its task aborted.
+        let dir = std::env::temp_dir().join(format!("gt-app-reset-{}", random_hex(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(crate::storage::VAULT_FILE_NAME);
+        let state = AppState {
+            version: crate::storage::APP_STATE_VERSION,
+            chats: vec![saved.clone()],
+        };
+        let vault = gt_store::create(&path, "test-passphrase", &state).unwrap();
+        let mut vault_rt = VaultRuntime::Unlocked { vault, state };
+
+        let mut view = saved.to_view();
+        view.key_mismatch = true;
+        let (task_tx, _task_rx) = unbounded_channel();
+        let handle = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        let abort = handle.abort_handle();
+        chats = vec![ChatRecord {
+            view,
+            task_tx,
+            seen_messages: HashSet::new(),
+            task_abort: Some(abort),
+        }];
+        let result = reset_contact_in_place(&mut chats, &mut pending, &mut vault_rt, "saved-reset")
+            .expect("reset result");
+        assert!(chats.is_empty());
+        assert!(result.removed_from_vault);
+        assert!(result.save_error.is_none());
+        assert!(handle.await.unwrap_err().is_cancelled());
+
+        let (_vault, loaded) = gt_store::unlock::<AppState>(&path, "test-passphrase").unwrap();
+        assert!(loaded.chats.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
