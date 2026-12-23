@@ -99,18 +99,34 @@ After rendezvous (or invite import), both peers run an onion service for the cha
 - Both sides validate that the remote static key equals the pinned peer identity inside the Noise handshake. A mismatch aborts.
 - On disconnect, role A keeps accepting and role B keeps retrying; unacknowledged messages are resent after reconnect.
 
+### Saved-contact reconnect
+
+After the first successful Noise XX handshake and pin check in either code-word or invite mode, the app persists the verified contact (and the listener's onion private key in Tor mode) inside the encrypted vault. Saved chats are restored on vault unlock and reconnect automatically without using the relay:
+
+- In `--local` mode, reconnect starts immediately. In Tor mode, it starts once Tor bootstrap is Ready; if Tor fails, pending restored chats become Closed with an error.
+- A saved listener binds a fresh loopback port and republishes the **same** v3 onion address using the saved private key (in `--local`, it binds the saved loopback port instead), then runs Noise XX as responder with the saved pin as the expected remote key and the saved prologue.
+- A saved dialer connects to the saved peer host:port and runs Noise XX as initiator with the saved pin and saved prologue.
+- Saved-contact reconnect uses **no relay**, no pairing code, no invite token, and no `AUTH` line. The prologue (derived from the token in invite mode) is stored encrypted in the vault; the token itself is not stored.
+- A changed peer key is rejected across restarts: the Noise handshake returns `IdentityMismatch` against the saved pin, the chat stays offline, and shows `Ключ собеседника изменился — соединение отклонено` (a warning is emitted once per mismatch streak). There is no deliberate reset-pin or recovery UI yet.
+
 ## 5. Invite mode
 
 - Invite format: `gutternet://invite/v1/<onion-host>:<port>/<token>` where `<token>` is 32 random bytes encoded as base64url without padding (43 chars).
 - On import, the dialer connects to the onion address, sends one line `AUTH <token>\n`. The listener replies `OK\n` and both run the Noise XX handshake as A (listener) and B (dialer). Wrong token: the listener closes the connection.
-- The listener pins the first remote static key that completes the handshake; later connections must present the same key. The token is valid for the lifetime of the open chat (so the pinned peer can reconnect); it is never written to disk in v1.
+- The listener pins the first remote static key that completes the handshake; later connections must present the same key. The token is valid for the lifetime of the open chat and is never written to disk in v1; the derived prologue is stored in the encrypted vault only as part of a verified saved contact.
 - The dialer uses TOFU for the listener's Noise static key. After the handshake both sides may show `format_sas(handshake_hash)` as an optional extra safety code.
 - In `--local` development mode only, invites use `127.0.0.1:<port>` and the strict `.onion` validation is bypassed by the app.
 
 ## 6. Storage
 
-- Local vault file `vault.json.enc`: magic `GTVAULT1`, Argon2id parameters/salt, XChaCha20-Poly1305 nonce + ciphertext of JSON `AppState`.
-- Default for v1: no message history on disk unless persistence is enabled; in-memory state otherwise.
+- Local vault file `vault.json.enc` under `--data-dir` (the same directory also holds Tor state). It uses the `gt-store` binary format: magic `GTVAULT1`, Argon2id parameters/salt, XChaCha20-Poly1305 nonce + ciphertext of JSON `AppState`, written atomically with mode `0600`.
+- `gt-store` exposes an unlocked session API (`create`, `unlock`, `Vault::path`, `Vault::save`). `create` and `unlock` run Argon2id once with the defaults (64 MiB, t=3, p=1). `Vault::save` reuses the same salt/parameters and cached key with a fresh random 24-byte nonce (no re-running Argon2) and rewrites atomically. The cached key is zeroized on drop and redacted in `Debug`. The on-disk `GTVAULT1` format and the existing encrypt/decrypt/load/save functions are unchanged.
+- The vault payload is versioned JSON `AppState { version: 1, chats: Vec<SavedChat> }`, validated on unlock: version must match, chat ids must be non-empty and unique, a listener must have a saved `local_onion` with host and non-zero port, and a dialer must have `peer_host` and a non-zero port.
+- `SavedChat` stores: `id`, `title`, `mode` (`Code` / `InviteHost` / `InviteGuest`), `role` (listener/dialer), the per-chat local Noise identity private key (32 bytes), the pinned remote static public key (32 bytes), `peer_host`/`peer_port` for a dialer, the original direct-channel Noise prologue (32 bytes), an optional saved onion for a listener (`host`, `advertised_port`, and `private_key` as `ED25519-V3:` in Tor mode; `private_key` is `None` for loopback `--local`), and optional `messages` (`id`, `outgoing`, `body`, `status`).
+- Never persisted: pairing codes, invite tokens, unfinished `WaitingPeer`/`AwaitingSas` sessions, and the in-memory outbox. Unfinished sessions disappear on restart.
+- `--ephemeral` neither reads nor writes the vault (all chats, pins and history stay in memory). Message history is persisted only when `--history` is active (default off), and `--history` cannot be combined with `--ephemeral`. Existing stored history is loaded regardless of the flag. After restore, outgoing non-`Delivered` markers are not shown and the outbox is not retransmitted.
+- A verified contact is saved after the first successful Noise XX handshake/pin check; see the saved-contact reconnect rules in section 4.
+- The vault does not encrypt the Tor DataDirectory, torrc, control cookie or logs; OS file permissions and full-disk encryption remain the protection for those.
 
 ## 7. Explicit non-goals for v1
 

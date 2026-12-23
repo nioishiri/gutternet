@@ -8,12 +8,18 @@ use std::rc::Rc;
 
 use opentui::prelude::*;
 use opentui::widget::SelectOption;
+use zeroize::Zeroize;
 
 use crate::backend::{BackendConfig, BackendHandle};
-use crate::model::{BackendEvent, ChatMode, ChatPhase, ChatView, NoticeLevel, TorView, UiCommand};
+use crate::model::{
+    BackendEvent, ChatMode, ChatPhase, ChatView, NoticeLevel, Passphrase, TorView, UiCommand,
+    VaultView,
+};
+use crate::storage::VAULT_FILE_NAME;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Panel {
+    Vault,
     Welcome,
     Input,
     CodeStatus,
@@ -28,7 +34,25 @@ enum InputAction {
     ImportInvite,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VaultEntry {
+    /// No text entry active (setup choice menu or busy state).
+    None,
+    /// Entering the passphrase for an existing vault.
+    Unlock,
+    /// Creating a vault: first passphrase entry.
+    CreateFirst,
+    /// Creating a vault: confirmation passphrase entry.
+    CreateConfirm,
+}
+
 struct UiState {
+    vault: VaultView,
+    vault_entry: VaultEntry,
+    vault_input: String,
+    vault_pending: Option<Passphrase>,
+    vault_error: Option<String>,
+    vault_path: String,
     tor: TorView,
     chats: Vec<ChatView>,
     active_chat: Option<String>,
@@ -46,6 +70,15 @@ struct Widgets {
     tor_text: Text,
     sidebar_select: Select,
     sidebar_empty: Text,
+    vault_panel: View,
+    vault_title: Text,
+    vault_path: Text,
+    vault_hint: Text,
+    vault_setup_select: Select,
+    vault_secret_label: Text,
+    vault_secret: Text,
+    vault_status: Text,
+    vault_footer: Text,
     welcome_panel: View,
     welcome_select: Select,
     welcome_status: Text,
@@ -66,6 +99,7 @@ struct Widgets {
     sas_select: Select,
     chat_panel: View,
     chat_header: Text,
+    chat_status: Text,
     chat_messages: ScrollBox,
     msg_input: Input,
     chat_hint: Text,
@@ -77,10 +111,22 @@ struct Widgets {
 pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
     let app = App::new(AppOptions::default())?;
     let relay_display = config.relay.as_ref().map(|r| r.display());
+    let initial_vault = if config.ephemeral {
+        VaultView::Unlocked { persistent: false }
+    } else {
+        VaultView::Initializing
+    };
+    let vault_path_display = config.data_dir.join(VAULT_FILE_NAME).display().to_string();
     let backend = BackendHandle::spawn(app.proxy(), config);
     let cmd_tx = backend.sender();
     let theme = app.theme();
     let state = Rc::new(RefCell::new(UiState {
+        vault: initial_vault,
+        vault_entry: VaultEntry::None,
+        vault_input: String::new(),
+        vault_pending: None,
+        vault_error: None,
+        vault_path: vault_path_display,
         tor: TorView::Starting,
         chats: Vec::new(),
         active_chat: None,
@@ -124,6 +170,55 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
         .child(&sidebar_select)
         .child(&sidebar_empty)
         .child(&sidebar_hint);
+
+    // ---- Vault panel ------------------------------------------------------
+    let vault_title = Text::new(&app, "Зашифрованное хранилище")
+        .fg(theme.accent)
+        .bold();
+    let vault_path = Text::new(&app, "").fg(theme.muted);
+    let vault_hint = Text::new(&app, "")
+        .fg(theme.foreground)
+        .wrap(WrapMode::Word);
+    let vault_setup_select = Select::new(&app)
+        .options([
+            SelectOption::new(
+                "Создать хранилище",
+                "Зашифровать контакты, пины и ключи паролем (Argon2id + XChaCha20-Poly1305)",
+            ),
+            SelectOption::new(
+                "Продолжить без сохранения",
+                "Эфемерный режим: ничего не пишется на диск",
+            ),
+        ])
+        .show_description(true)
+        .grow(1.0);
+    let vault_secret_label = Text::new(&app, "").fg(theme.muted);
+    let vault_secret = Text::new(&app, "").fg(theme.foreground).bold();
+    let vault_status = Text::new(&app, "").fg(theme.warning);
+    let vault_footer = Text::new(&app, "").fg(theme.muted);
+    let vault_panel = View::new(&app)
+        .grow(1.0)
+        .gap(1)
+        .padding_x(2)
+        .padding_y(1)
+        .child(
+            &View::new(&app)
+                .grow(1.0)
+                .border(BorderStyle::Rounded)
+                .border_color(theme.border)
+                .title(" Хранилище ")
+                .padding_x(2)
+                .padding_y(1)
+                .gap(1)
+                .child(&vault_title)
+                .child(&vault_path)
+                .child(&vault_hint)
+                .child(&vault_setup_select)
+                .child(&vault_secret_label)
+                .child(&vault_secret)
+                .child(&vault_status)
+                .child(&vault_footer),
+        );
 
     // ---- Welcome panel ----------------------------------------------------
     let welcome_title = Text::new(&app, "Приватный P2P-чат через Tor")
@@ -279,6 +374,7 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
 
     // ---- Chat panel -------------------------------------------------------
     let chat_header = Text::new(&app, "").fg(theme.accent).bold();
+    let chat_status = Text::new(&app, "").fg(theme.warning);
     let chat_messages = ScrollBox::new(&app).sticky(true).grow(1.0).scrollbars(true);
     let msg_input = Input::new(&app)
         .placeholder("Сообщение…")
@@ -295,6 +391,7 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
         .padding_x(1)
         .padding_y(1)
         .child(&chat_header)
+        .child(&chat_status)
         .child(
             &View::new(&app)
                 .border(BorderStyle::Rounded)
@@ -327,6 +424,7 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
         .grow(1.0)
         .border(BorderStyle::Rounded)
         .border_color(theme.border)
+        .child(&vault_panel)
         .child(&welcome_panel)
         .child(&input_panel)
         .child(&code_panel)
@@ -360,6 +458,15 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
         tor_text,
         sidebar_select,
         sidebar_empty,
+        vault_panel,
+        vault_title,
+        vault_path,
+        vault_hint,
+        vault_setup_select,
+        vault_secret_label,
+        vault_secret,
+        vault_status,
+        vault_footer,
         welcome_panel,
         welcome_select,
         welcome_status,
@@ -380,6 +487,7 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
         sas_select,
         chat_panel,
         chat_header,
+        chat_status,
         chat_messages,
         msg_input,
         chat_hint,
@@ -390,6 +498,37 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
     app.on_message({
         let (app, widgets, state) = (app.clone(), widgets.clone(), state.clone());
         move |_cx, event: &BackendEvent| match event {
+            BackendEvent::Vault(vault) => {
+                {
+                    let mut s = state.borrow_mut();
+                    s.vault = vault.clone();
+                    match vault {
+                        VaultView::Setup => {
+                            s.vault_entry = VaultEntry::None;
+                            s.vault_input.zeroize();
+                            s.vault_pending = None;
+                        }
+                        VaultView::Locked => {
+                            s.vault_entry = VaultEntry::Unlock;
+                            s.vault_input.zeroize();
+                            s.vault_pending = None;
+                        }
+                        VaultView::Busy { .. } => {
+                            s.vault_entry = VaultEntry::None;
+                            s.vault_input.zeroize();
+                            s.vault_pending = None;
+                        }
+                        VaultView::Unlocked { .. } => {
+                            s.vault_entry = VaultEntry::None;
+                            s.vault_input.zeroize();
+                            s.vault_pending = None;
+                            s.vault_error = None;
+                        }
+                        VaultView::Initializing => {}
+                    }
+                }
+                refresh_ui(&app, &widgets, &state);
+            }
             BackendEvent::Tor(tor) => {
                 state.borrow_mut().tor = tor.clone();
                 refresh_ui(&app, &widgets, &state);
@@ -411,11 +550,70 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
                 refresh_ui(&app, &widgets, &state);
             }
             BackendEvent::Notice { level, text } => {
-                if *level == NoticeLevel::Error {
-                    state.borrow_mut().pending_open_newest = false;
+                {
+                    let mut s = state.borrow_mut();
+                    if *level == NoticeLevel::Error {
+                        s.pending_open_newest = false;
+                        if !matches!(s.vault, VaultView::Unlocked { .. }) {
+                            s.vault_error = Some(text.clone());
+                        }
+                    }
                 }
                 set_notice(&app, &widgets, *level, text.clone());
+                refresh_ui(&app, &widgets, &state);
             }
+        }
+    });
+
+    // Vault setup menu.
+    widgets.vault_setup_select.on_select({
+        let (app, widgets, state, cmd_tx) =
+            (app.clone(), widgets.clone(), state.clone(), cmd_tx.clone());
+        move |_cx, index, _option| match index {
+            0 => {
+                {
+                    let mut s = state.borrow_mut();
+                    s.vault_entry = VaultEntry::CreateFirst;
+                    s.vault_input.zeroize();
+                    s.vault_pending = None;
+                    s.vault_error = None;
+                }
+                refresh_ui(&app, &widgets, &state);
+            }
+            1 => {
+                let _ = cmd_tx.send(UiCommand::UseEphemeral);
+            }
+            _ => {}
+        }
+    });
+
+    // Paste into masked vault passphrase entry.
+    app.on_paste({
+        let (app, widgets, state) = (app.clone(), widgets.clone(), state.clone());
+        move |_cx, text: &str| {
+            let active = {
+                let s = state.borrow();
+                s.panel == Panel::Vault && s.vault_entry != VaultEntry::None
+            };
+            if !active {
+                return;
+            }
+            {
+                let mut s = state.borrow_mut();
+                let mut remaining = 256usize.saturating_sub(s.vault_input.chars().count());
+                for ch in text.chars() {
+                    if ch.is_control() {
+                        continue;
+                    }
+                    if remaining == 0 {
+                        break;
+                    }
+                    s.vault_input.push(ch);
+                    remaining -= 1;
+                }
+                s.vault_error = None;
+            }
+            refresh_ui(&app, &widgets, &state);
         }
     });
 
@@ -522,11 +720,55 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
 
     // Global shortcuts (keys bubble here from the focused widget).
     app.on_key({
-        let (app, widgets, state) = (app.clone(), widgets.clone(), state.clone());
+        let (app, widgets, state, cmd_tx) =
+            (app.clone(), widgets.clone(), state.clone(), cmd_tx.clone());
         move |cx, key| {
             if key.matches("ctrl+q") {
                 cx.quit();
-            } else if key.matches("ctrl+n") {
+                return;
+            }
+            // The vault panel captures keyboard input itself (masked entry) or
+            // leaves the setup Select focused; other global shortcuts are off.
+            if state.borrow().panel == Panel::Vault {
+                let entry = state.borrow().vault_entry;
+                if entry != VaultEntry::None {
+                    let plain = !key.modifiers.contains(Modifiers::CTRL)
+                        && !key.modifiers.contains(Modifiers::ALT)
+                        && !key.modifiers.contains(Modifiers::SUPER)
+                        && !matches!(key.kind, opentui::input::KeyEventKind::Release);
+                    if plain {
+                        match key.code {
+                            KeyCode::Char(ch) if !ch.is_control() => {
+                                {
+                                    let mut s = state.borrow_mut();
+                                    if s.vault_input.chars().count() < 256 {
+                                        s.vault_input.push(ch);
+                                    }
+                                    s.vault_error = None;
+                                }
+                                refresh_ui(&app, &widgets, &state);
+                            }
+                            KeyCode::Backspace => {
+                                {
+                                    let mut s = state.borrow_mut();
+                                    s.vault_input.pop();
+                                    s.vault_error = None;
+                                }
+                                refresh_ui(&app, &widgets, &state);
+                            }
+                            KeyCode::Enter => {
+                                submit_vault_entry(&app, &widgets, &state, &cmd_tx);
+                            }
+                            KeyCode::Escape => {
+                                cancel_vault_entry(&app, &widgets, &state);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                return;
+            }
+            if key.matches("ctrl+n") {
                 {
                     let mut s = state.borrow_mut();
                     if s.panel != Panel::Sas {
@@ -609,6 +851,105 @@ fn open_input(app: &App, widgets: &Widgets, state: &Rc<RefCell<UiState>>, action
     refresh_ui(app, widgets, state);
 }
 
+fn submit_vault_entry(
+    app: &App,
+    widgets: &Widgets,
+    state: &Rc<RefCell<UiState>>,
+    cmd_tx: &tokio::sync::mpsc::UnboundedSender<UiCommand>,
+) {
+    let entry = state.borrow().vault_entry;
+    match entry {
+        VaultEntry::Unlock => {
+            let value = {
+                let mut s = state.borrow_mut();
+                let value = std::mem::take(&mut s.vault_input);
+                s.vault_error = None;
+                s.vault_entry = VaultEntry::None;
+                value
+            };
+            if value.is_empty() {
+                let mut s = state.borrow_mut();
+                s.vault_entry = VaultEntry::Unlock;
+                s.vault_error = Some("Введите пароль.".to_string());
+                drop(s);
+                refresh_ui(app, widgets, state);
+                return;
+            }
+            let _ = cmd_tx.send(UiCommand::UnlockVault {
+                passphrase: Passphrase::new(value),
+            });
+            refresh_ui(app, widgets, state);
+        }
+        VaultEntry::CreateFirst => {
+            let too_short = state.borrow().vault_input.chars().count() < 8;
+            if too_short {
+                state.borrow_mut().vault_error =
+                    Some("Пароль должен содержать минимум 8 символов.".to_string());
+                refresh_ui(app, widgets, state);
+                return;
+            }
+            {
+                let mut s = state.borrow_mut();
+                let value = std::mem::take(&mut s.vault_input);
+                s.vault_pending = Some(Passphrase::new(value));
+                s.vault_entry = VaultEntry::CreateConfirm;
+                s.vault_error = None;
+            }
+            refresh_ui(app, widgets, state);
+        }
+        VaultEntry::CreateConfirm => {
+            let value = Passphrase::new(std::mem::take(&mut state.borrow_mut().vault_input));
+            let matches = state
+                .borrow()
+                .vault_pending
+                .as_ref()
+                .is_some_and(|pending| pending.expose() == value.expose());
+            if !matches {
+                let mut s = state.borrow_mut();
+                s.vault_pending = None;
+                s.vault_entry = VaultEntry::CreateFirst;
+                s.vault_input.zeroize();
+                s.vault_error = Some("Пароли не совпадают. Попробуйте снова.".to_string());
+                drop(s);
+                refresh_ui(app, widgets, state);
+                return;
+            }
+            let passphrase = state.borrow_mut().vault_pending.take();
+            {
+                let mut s = state.borrow_mut();
+                s.vault_entry = VaultEntry::None;
+                s.vault_input.zeroize();
+                s.vault_error = None;
+            }
+            if let Some(passphrase) = passphrase {
+                let _ = cmd_tx.send(UiCommand::CreateVault { passphrase });
+            }
+            refresh_ui(app, widgets, state);
+        }
+        VaultEntry::None => {}
+    }
+}
+
+fn cancel_vault_entry(app: &App, widgets: &Widgets, state: &Rc<RefCell<UiState>>) {
+    let entry = state.borrow().vault_entry;
+    match entry {
+        VaultEntry::Unlock => {
+            let mut s = state.borrow_mut();
+            s.vault_input.zeroize();
+            s.vault_error = None;
+        }
+        VaultEntry::CreateFirst | VaultEntry::CreateConfirm => {
+            let mut s = state.borrow_mut();
+            s.vault_entry = VaultEntry::None;
+            s.vault_input.zeroize();
+            s.vault_pending = None;
+            s.vault_error = None;
+        }
+        VaultEntry::None => {}
+    }
+    refresh_ui(app, widgets, state);
+}
+
 fn truncate_text(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.to_string();
@@ -631,9 +972,25 @@ fn phase_icon(phase: ChatPhase) -> &'static str {
 
 fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
     let theme = app.theme();
-    let (tor, chats, active_id, current_panel, relay) = {
+    let (
+        vault,
+        vault_entry,
+        vault_input,
+        vault_error,
+        vault_path,
+        tor,
+        chats,
+        active_id,
+        current_panel,
+        relay,
+    ) = {
         let s = state.borrow();
         (
+            s.vault.clone(),
+            s.vault_entry,
+            s.vault_input.clone(),
+            s.vault_error.clone(),
+            s.vault_path.clone(),
             s.tor.clone(),
             s.chats.clone(),
             s.active_chat.clone(),
@@ -641,6 +998,7 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
             s.relay.clone(),
         )
     };
+    let vault_active = !matches!(vault, VaultView::Unlocked { .. });
 
     // Tor status in the header.
     let (tor_label, tor_color) = match &tor {
@@ -700,29 +1058,34 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
         .as_ref()
         .and_then(|id| chats.iter().find(|c| &c.id == id))
         .cloned();
-    let desired_panel = match &active {
-        None => {
-            if current_panel == Panel::Input {
-                Panel::Input
-            } else {
-                Panel::Welcome
-            }
-        }
-        Some(chat) => match chat.phase {
-            ChatPhase::WaitingPeer => {
-                if chat.invite.is_some() {
-                    Panel::Invite
+    let desired_panel = if vault_active {
+        Panel::Vault
+    } else {
+        match &active {
+            None => {
+                if current_panel == Panel::Input {
+                    Panel::Input
                 } else {
-                    Panel::CodeStatus
+                    Panel::Welcome
                 }
             }
-            ChatPhase::AwaitingSas => Panel::Sas,
-            ChatPhase::Connecting | ChatPhase::Online | ChatPhase::Offline => Panel::Chat,
-            ChatPhase::Closed => Panel::CodeStatus,
-        },
+            Some(chat) => match chat.phase {
+                ChatPhase::WaitingPeer => {
+                    if chat.invite.is_some() {
+                        Panel::Invite
+                    } else {
+                        Panel::CodeStatus
+                    }
+                }
+                ChatPhase::AwaitingSas => Panel::Sas,
+                ChatPhase::Connecting | ChatPhase::Online | ChatPhase::Offline => Panel::Chat,
+                ChatPhase::Closed => Panel::CodeStatus,
+            },
+        }
     };
     let desired_chat = active.as_ref().map(|c| c.id.clone());
 
+    w.vault_panel.visible(desired_panel == Panel::Vault);
     w.welcome_panel.visible(desired_panel == Panel::Welcome);
     w.input_panel.visible(desired_panel == Panel::Input);
     w.code_panel.visible(desired_panel == Panel::CodeStatus);
@@ -732,6 +1095,116 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
 
     // Fill the visible panel.
     match desired_panel {
+        Panel::Vault => {
+            w.vault_path.set_text(format!("Файл: {vault_path}"));
+            let secret_visible = matches!(
+                vault_entry,
+                VaultEntry::Unlock | VaultEntry::CreateFirst | VaultEntry::CreateConfirm
+            );
+            let setup_visible =
+                matches!(vault, VaultView::Setup) && vault_entry == VaultEntry::None;
+            w.vault_setup_select.visible(setup_visible);
+            w.vault_secret_label.visible(secret_visible);
+            w.vault_secret.visible(secret_visible);
+
+            let (title, hint, label, footer): (&str, &str, &str, &str) = match (&vault, vault_entry)
+            {
+                (VaultView::Initializing, _) => (
+                    "Проверка хранилища",
+                    "Проверяем наличие локального зашифрованного хранилища…",
+                    "",
+                    "Ctrl+Q — выход",
+                ),
+                (VaultView::Setup, VaultEntry::None) => (
+                    "Хранилище не создано",
+                    "Создайте зашифрованное локальное хранилище для контактов, пинов и ключей или продолжите без сохранения на диск.",
+                    "",
+                    "Enter — выбрать • Ctrl+Q — выход",
+                ),
+                (VaultView::Setup, VaultEntry::CreateFirst) => (
+                    "Создание хранилища",
+                    "Придумайте пароль от хранилища (минимум 8 символов). Восстановить забытый пароль невозможно.",
+                    "Пароль:",
+                    "Enter — продолжить • Esc — назад • Ctrl+Q — выход",
+                ),
+                (VaultView::Setup, VaultEntry::CreateConfirm) => (
+                    "Создание хранилища",
+                    "Повторите пароль, чтобы исключить опечатку.",
+                    "Повторите пароль:",
+                    "Enter — создать • Esc — назад • Ctrl+Q — выход",
+                ),
+                (VaultView::Setup, VaultEntry::Unlock) => (
+                    "Создание хранилища",
+                    "Придумайте пароль от хранилища (минимум 8 символов).",
+                    "Пароль:",
+                    "Enter — продолжить • Esc — назад • Ctrl+Q — выход",
+                ),
+                (VaultView::Locked, VaultEntry::Unlock) => (
+                    "Разблокировка хранилища",
+                    "Введите пароль от vault.json.enc. Пароль не сохраняется и не логируется.",
+                    "Пароль:",
+                    "Enter — разблокировать • Ctrl+Q — выход",
+                ),
+                (VaultView::Locked, _) => (
+                    "Разблокировка хранилища",
+                    "Идёт расшифровка хранилища…",
+                    "",
+                    "Ctrl+Q — выход",
+                ),
+                (VaultView::Busy { exists: true }, _) => (
+                    "Разблокировка хранилища",
+                    "Идёт вывод ключа Argon2id (64 MiB, t=3, p=1)…",
+                    "",
+                    "Ctrl+Q — выход",
+                ),
+                (VaultView::Busy { exists: false }, _) => (
+                    "Создание хранилища",
+                    "Идёт вывод ключа Argon2id (64 MiB, t=3, p=1)…",
+                    "",
+                    "Ctrl+Q — выход",
+                ),
+                (VaultView::Unlocked { .. }, _) => ("", "", "", ""),
+            };
+            w.vault_title.set_text(title);
+            w.vault_hint.set_text(hint);
+            w.vault_footer.set_text(footer);
+            if secret_visible {
+                w.vault_secret_label.set_text(label);
+                let masked = format!("{}▌", "•".repeat(vault_input.chars().count()));
+                w.vault_secret.set_text(masked);
+            } else {
+                w.vault_secret_label.set_text("");
+                w.vault_secret.set_text("");
+            }
+            let (status_text, status_color) = if let Some(err) = &vault_error {
+                (err.clone(), theme.error)
+            } else {
+                let text = match (&vault, vault_entry) {
+                    (VaultView::Initializing, _) => "Проверка локального хранилища…",
+                    (VaultView::Setup, VaultEntry::None) => "Выберите действие",
+                    (VaultView::Setup, VaultEntry::CreateFirst) => "Минимум 8 символов",
+                    (VaultView::Setup, VaultEntry::CreateConfirm) => "Повторите пароль",
+                    (VaultView::Setup, VaultEntry::Unlock) => "Минимум 8 символов",
+                    (VaultView::Locked, VaultEntry::Unlock) => "Хранилище заблокировано",
+                    (VaultView::Locked, _) => "Разблокировка…",
+                    (VaultView::Busy { .. }, _) => "Идёт вывод ключа Argon2id…",
+                    (VaultView::Unlocked { .. }, _) => "",
+                };
+                let color = match &vault {
+                    VaultView::Initializing | VaultView::Busy { .. } => theme.warning,
+                    _ => theme.muted,
+                };
+                (text.to_string(), color)
+            };
+            w.vault_status.set_text(status_text);
+            w.vault_status.fg(status_color);
+
+            if setup_visible {
+                w.vault_setup_select.focus();
+            } else {
+                app.blur();
+            }
+        }
         Panel::Chat => {
             if let Some(chat) = &active {
                 let color = match chat.phase {
@@ -752,6 +1225,17 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
                 }
                 w.chat_header.set_text(header);
                 w.chat_header.fg(color);
+                if chat.phase == ChatPhase::Online {
+                    w.chat_status.set_text("");
+                } else {
+                    w.chat_status
+                        .set_text(truncate_text(&chat.status_text, 140));
+                    w.chat_status.fg(if chat.phase == ChatPhase::Closed {
+                        theme.error
+                    } else {
+                        theme.warning
+                    });
+                }
 
                 w.chat_messages.clear();
                 if chat.messages.is_empty() {
@@ -875,6 +1359,7 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
                     w.sidebar_select.focus();
                 }
             }
+            Panel::Vault => {}
         }
     }
 }

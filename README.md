@@ -4,28 +4,29 @@
 
 GutterNet is a terminal peer-to-peer messenger that minimizes metadata by running over Tor. Two peers pair with a short human-readable code, run a password-authenticated key exchange through an untrusted rendezvous relay, and then talk directly over a Noise-encrypted onion-to-onion channel. There is no account, phone number, email address, or server-side inbox.
 
-The protocol is a working draft ([`docs/PROTOCOL.md`](docs/PROTOCOL.md)). The client and core crates exist, with tests for the protocol, relay, vault and Tor layers, but nothing has been released, the encrypted vault is not wired into the client yet, there is no default public relay, and no external audit has happened. Anything marked *planned* is not implemented yet. Do not treat this as production software, and do not rely on it for anonymity.
+The protocol is a working draft ([`docs/PROTOCOL.md`](docs/PROTOCOL.md)). The client and core crates exist, with tests for the protocol, relay, vault and Tor layers, and the encrypted local vault is wired into the client for verified contacts, pins, keys and optional history. Nothing has been released, there is no default public relay, and no external audit has happened. Anything marked *planned* is not implemented yet. Do not treat this as production software, and do not rely on it for anonymity.
 
 ## Current status
 
 - **Pre-alpha, no releases, no external security audit.** The wire format, on-disk format and CLI may change without notice.
-- **Implemented and tested:** `gt-core` (pairing codes, framing, SPAKE2, sealed hello, SAS, Noise XX channel, invites), `gt-relay` (relay server/client), `gt-store` (encrypted vault crate), `gt-tor` (isolated C Tor child process, SOCKS5, ephemeral v3 onion services via Tor's ControlPort), and `gt-app` (OpenTUI frontend, async backend, CLI).
-- **Not yet wired or shipped:** the vault/persistent pins/history in `gt-app`, a default public relay (`DEFAULT_RELAY` is `None`), bundled Tor runtime in releases, a video-free OpenTUI native build, automated UI/end-to-end tests, and end-to-end Tor tests in CI.
+- **Implemented and tested:** `gt-core` (pairing codes, framing, SPAKE2, sealed hello, SAS, Noise XX channel, invites), `gt-relay` (relay server/client), `gt-store` (encrypted vault container and unlocked session API), `gt-tor` (isolated C Tor child process, SOCKS5, v3 onion services via Tor's ControlPort), and `gt-app` (OpenTUI frontend, async backend, CLI, encrypted vault integration with persistent verified contacts/pins/keys, optional history, saved-contact reconnect).
+- **Not yet shipped:** a default public relay (`DEFAULT_RELAY` is `None`), bundled Tor runtime in releases, a video-free OpenTUI native build, automated UI/end-to-end tests, real-Tor end-to-end tests in CI, and a key-change recovery/localization UX.
 - **Design target for v1:** 1:1 text chat, both peers online, Linux x86_64 first.
 - **Planned, not in v1:** offline delivery / store-and-forward mailboxes, file transfer, group chats, multi-device support, post-quantum hybrids, Tor client authorization for chat onion services, bridges UI, cover traffic.
 - The code-word flow uses SPAKE2 and a manually compared SAS; the invite flow skips SPAKE2 and relies on a secret onion address plus a one-time token. See [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) for the boundaries.
 
 ## Key properties
 
-- **Tor-only transport.** Each client runs an isolated C Tor child process with its own DataDirectory, loopback SOCKS5 and cookie-authenticated ControlPort. Chat onion services are ephemeral v3 services created with `ADD_ONION` and mapped to a loopback listener. A system `tor` can be used during development (`GUTTERNET_TOR_BIN` overrides the binary); bundling Tor in releases is planned.
+- **Tor-only transport.** Each client runs an isolated C Tor child process with its own DataDirectory, loopback SOCKS5 and cookie-authenticated ControlPort. Chat onion services are per-chat v3 services created with `ADD_ONION` and mapped to a loopback listener; once a listener's contact is verified, its onion key is stored in the encrypted vault so the same address can be republished after restart. A system `tor` can be used during development (`GUTTERNET_TOR_BIN` overrides the binary); bundling Tor in releases is planned.
 - **Untrusted rendezvous.** The relay only matches two clients on a 6-digit slot and forwards opaque frames while pairing happens. It has no crypto dependencies and never handles chat messages.
 - **Pairing code `NNNNNN-word1-word2-...-word8`.** The 6-digit nameplate is the public relay slot. The eight BIP39 English words are an 88-bit secret used as the SPAKE2 (RFC 9382) password and are never sent to the relay.
 - **Encrypted hello.** After PAKE, each side sends its X25519 identity key and onion address in an XChaCha20-Poly1305 sealed hello. The relay is no longer needed afterward.
 - **Direct Noise XX channel.** Role B dials role A's onion service and retries; role A accepts. Peers run `Noise_XX_25519_ChaChaPoly_BLAKE2s`. The remote static key must match the key learned during pairing (TOFU pinning); a changed key is rejected instead of being silently trusted.
 - **Manual SAS check.** Both sides display a 12-digit SAS (`XXXX-XXXX-XXXX`, 40 bits) derived from the PAKE session and both identity keys. The app waits for you to compare it out of band and confirm before it opens the direct channel.
-- **Invite links.** `gutternet://invite/v1/<onion>:<port>/<token>` works without a relay. The inviter hosts an onion service and displays a one-time 32-byte token in the link; while the chat is open, the link lives in memory only, and the host pins the first peer that completes a handshake (other keys are rejected). After connecting, the app also shows a 12-digit safety code derived from the Noise handshake hash. The invite prologue binds only the token hash.
-- **Local outbox, no offline mailbox.** Unacknowledged outgoing messages stay in an in-memory outbox while the chat is open and are retried after reconnect. Nothing is delivered while the app is closed, and there is no server-side queue.
-- **Encrypted local vault crate.** `gt-store` encrypts a JSON payload into a binary blob (`GTVAULT1` magic, Argon2id 64 MiB / t=3 / p=1, XChaCha20-Poly1305). Wiring it into the app for optional history and persistent pins is still pending; the current client keeps chat state and pins in memory and does not write history to disk.
+- **Invite links.** `gutternet://invite/v1/<onion>:<port>/<token>` works without a relay. The inviter hosts an onion service and displays a 32-byte token in the link; while the chat is open, the token lives in memory only and is never persisted, and the host pins the first peer that completes a handshake (other keys are rejected). After connecting, the app also shows a 12-digit safety code derived from the Noise handshake hash. The invite prologue binds only the token hash.
+- **Saved contacts reconnect automatically.** After the first successful Noise XX handshake and pin check, the verified contact is stored in the encrypted vault (for a Tor listener, including its onion private key; for a dialer, the peer address; plus pins, per-chat keys and prologue). On unlock, saved chats reappear and reconnect without the relay, pairing code, invite token or `AUTH`; a changed peer key is rejected with `Ключ собеседника изменился — соединение отклонено`. There is no reset-pin/recovery UI yet.
+- **Local outbox, no offline mailbox.** Unacknowledged outgoing messages stay in an in-memory outbox while the chat is open and are retried after reconnect. Nothing is delivered while the app is closed, and there is no server-side queue. Optional message history (`--history`, off by default) is stored only inside the encrypted vault; the outbox itself is never persisted or retransmitted after restart.
+- **Encrypted local vault.** `gt-store` encrypts a JSON payload into a binary blob (`GTVAULT1` magic, Argon2id 64 MiB / t=3 / p=1, XChaCha20-Poly1305) and exposes an unlocked session API so the derived key is computed once and reused with a fresh nonce per save. The client stores the vault at `<data-dir>/vault.json.enc` and asks for a passphrase on startup (or offers first-run creation); `--ephemeral` skips the vault entirely. Pairing codes, invite tokens, unfinished sessions and the outbox are never written. The vault does not encrypt Tor's DataDirectory, torrc, control cookie or logs; OS permissions and full-disk encryption still matter.
 - **Rust UI binary, no JavaScript runtime.** The `gutternet` client uses OpenTUI 0.9.19 through its official Rust crate and native renderer. AGPL-3.0-or-later.
 
 ## How it works
@@ -44,7 +45,7 @@ relay slot <--- rendezvous relay (untrusted; sees slot, frame sizes, timing)
      sealed hello: X25519 identity + .onion address/port (XChaCha20-Poly1305)
                  |
                  v
-     relay is no longer needed; both peers host ephemeral onion services
+     relay is no longer needed; each peer hosts a v3 onion service
                  |
      compare SAS out of band and confirm in the app
                  |
@@ -62,19 +63,24 @@ relay slot <--- rendezvous relay (untrusted; sees slot, frame sizes, timing)
 
 ### Invite mode
 
-The inviter starts an onion service and generates a 32-byte random token in `gutternet://invite/v1/<onion>:<port>/<token>`. The joiner connects through Tor, sends `AUTH <token>`, and both run Noise XX with a prologue derived from the token hash. The listener pins the joiner's identity key on the first successful handshake; the joiner pins the listener's key on first use. After connecting, both sides show a 12-digit safety code derived from the Noise handshake hash as an optional extra check. There is no relay and no SPAKE2 in this mode.
+The inviter starts an onion service and generates a 32-byte random token in `gutternet://invite/v1/<onion>:<port>/<token>`. The joiner connects through Tor, sends `AUTH <token>`, and both run Noise XX with a prologue derived from the token hash. The listener pins the joiner's identity key on the first successful handshake; the joiner pins the listener's key on first use. After connecting, both sides show a 12-digit safety code derived from the Noise handshake hash as an optional extra check. There is no relay and no SPAKE2 in this mode. The token itself is never written to disk; once the contact is verified, the encrypted prologue and keys are saved in the vault so the chat can reconnect after restart without the token or `AUTH`.
+
+### Vault and restart behavior
+
+On first run with no vault file, `gutternet` offers to create an encrypted vault (passphrase entered twice, minimum 8 characters) or to continue without saving (`--ephemeral`). On later runs it asks for the passphrase with masked input. The vault stores only verified contacts, pins, per-chat keys, listener onion keys and, when `--history` is enabled, message history. Unfinished pairing sessions and the in-memory outbox are not persisted, and outgoing non-delivered markers are not restored. Saved chats reconnect automatically once the vault is unlocked and Tor is ready; `--local` starts them immediately.
 
 ## What GutterNet does not protect against
 
 In short: no tool can give you "100% anonymity", and this one does not try to.
 
-- **Offline peers:** there is no store-and-forward mailbox in v1. The in-memory outbox only helps while the chat is open; if you close the app, queued messages are lost.
+- **Offline peers:** there is no store-and-forward mailbox in v1. The in-memory outbox only helps while the chat is open; if you close the app, queued messages are lost. Optional history (`--history`) is restored on restart, but queued messages are not retransmitted.
 - **Traffic analysis:** a global passive adversary that can correlate timing and volume across Tor (or compromise enough Tor infrastructure) may still link peers. No cover traffic exists yet.
 - **Local network / ISP:** they can see that you use Tor and may block it. Bridges / pluggable transports are planned, not shipped.
 - **Relay metadata:** the relay learns the 6-digit slot, connection timing and frame sizes/volumes, even though it cannot read the secret words, onion addresses or messages.
 - **Compromised endpoint or peer:** malware, a stolen unlocked device, a keylogger, or a malicious conversation partner can always read what is on the screen.
 - **Weak or leaked pairing codes:** the pairing code is the password. Share it over a trusted channel, use it once, and verify the SAS.
-- **Pins are in memory only:** in the current backend, TOFU pins live for the lifetime of the chat task and are not persisted across app restarts, so a restart starts a new first-contact decision.
+- **Vault passphrase and local state:** the vault protects stored contacts, pins, keys and optional history at rest only as well as your passphrase; weak passphrases can be brute-forced offline, and an unlocked session exposes keys in memory. Tor's DataDirectory, torrc, control cookie and logs are not encrypted by the vault, so full-disk encryption and file permissions still matter. `--ephemeral` avoids writing a vault at all.
+- **Pins across restarts:** verified pins are persisted in the vault and a changed peer key is rejected across restarts, but there is no reset-pin/recovery UI yet, first contact still uses TOFU, and `--ephemeral` keeps pins in memory only.
 - **No Tor client auth on chat onion services in v1:** protection is at the application layer (secret onion address/token, Noise XX, pinned keys). Tor-level client authorization is planned.
 - **Quantum adversaries:** v1 is not post-quantum; hybrid PQ handshakes are on the roadmap.
 - **No audit:** the protocol and code have not been independently reviewed. See [`SECURITY.md`](SECURITY.md).
@@ -120,7 +126,8 @@ cargo run -p gt-app
 ```
 
 - `gt-relay` produces `gutternet-relay`. It supports `--listen`, `--wait-timeout-secs` (default 600) and `--max-rooms` (default 4096); see `--help`.
-- `gt-app` produces `gutternet`. Without `--local` it starts an isolated Tor child process and needs a reachable system `tor` (or `--tor-bin` / `GUTTERNET_TOR_BIN`). Options: `--relay <addr>` (otherwise `GUTTERNET_RELAY`, otherwise the built-in default, which is currently unset), `--data-dir <path>` (otherwise `$XDG_DATA_HOME/gutternet` or `~/.local/share/gutternet`), `--bootstrap-timeout-secs <n>` (default 180), and `--local`. Run `cargo run -p gt-app -- --help` for the exact list.
+- `gt-app` produces `gutternet`. Without `--local` it starts an isolated Tor child process and needs a reachable system `tor` (or `--tor-bin` / `GUTTERNET_TOR_BIN`). Options: `--relay <addr>` (otherwise `GUTTERNET_RELAY`, otherwise the built-in default, which is currently unset), `--data-dir <path>` (otherwise `$XDG_DATA_HOME/gutternet` or `~/.local/share/gutternet`; holds Tor state and `vault.json.enc`), `--bootstrap-timeout-secs <n>` (default 180), `--ephemeral` (do not read or write the vault; all chats/pins/history stay in memory), `--history` (persist message history in the vault; off by default, cannot be combined with `--ephemeral`), and `--local`. Run `cargo run -p gt-app -- --help` for the exact list.
+- On first run without a vault, the UI offers "Создать хранилище" (passphrase entered twice, minimum 8 characters) or "Продолжить без сохранения" (ephemeral); later runs ask for the passphrase with masked input. `--ephemeral` skips the vault prompts and shows an ephemeral-mode notice.
 - `--local` is a development mode that uses plain loopback TCP instead of Tor and provides no anonymity. It works for invite chats without a relay, or with a loopback relay for code-word mode (`cargo run -p gt-relay -- --listen 127.0.0.1:7777`, then `cargo run -p gt-app -- --local --relay 127.0.0.1:7777`).
 - Without a relay address, code-word pairing is unavailable in the UI; invite mode still works.
 - To reach a relay through Tor from a non-local client, the relay must be published as an onion service; see [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
@@ -133,7 +140,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-The real-Tor test is marked ignored because it needs a `tor` binary and Tor network access (`cargo test -p gt-tor --test real_tor -- --ignored`). The CI workflow runs fmt, clippy and the default test suite; automated UI and end-to-end tests are not written yet (`gt-app` has only a few unit tests).
+The real-Tor test is marked ignored because it needs a `tor` binary and Tor network access (`cargo test -p gt-tor --test real_tor -- --ignored`). The CI workflow runs fmt, clippy and the default test suite; automated UI and end-to-end tests are not written yet (`gt-app` has 11 unit tests covering relay/invite parsing, storage validation/restore, and local saved-contact reconnect with changed-key rejection; `gt-store` has 20). Manual local invite and code flows, including restart reconnect with history, were exercised.
 
 ## Documentation
 

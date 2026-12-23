@@ -680,6 +680,7 @@ dependencies = [
  "clap",
  "gt-core",
  "gt-relay",
+ "gt-store",
  "gt-tor",
  "opentui",
  "rand",

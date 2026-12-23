@@ -389,3 +389,248 @@ fn error_messages_do_not_leak_passphrase() {
     let rendered = format!("{err} {err:?}");
     assert!(!rendered.contains(passphrase));
 }
+
+fn create_fast<T: Serialize>(path: &Path, passphrase: &str, value: &T) -> Vault {
+    create_with_params(
+        path,
+        passphrase,
+        value,
+        TEST_M_COST_KIB,
+        TEST_T_COST,
+        TEST_P_COST,
+    )
+    .expect("fast vault creation should succeed")
+}
+
+fn assert_only_file(dir: &Path, expected_name: &str) {
+    let entries: Vec<_> = fs::read_dir(dir)
+        .expect("read_dir")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert_eq!(entries, vec![std::ffi::OsString::from(expected_name)]);
+}
+
+#[cfg(unix)]
+fn assert_mode_0600(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(path).expect("metadata").permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[test]
+fn vault_create_unlock_roundtrip() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("nested").join("session.vault");
+    let passphrase = "vault-create-passphrase";
+    let state = AppStateFixture::sample();
+
+    let vault = create_fast(&path, passphrase, &state);
+    assert_eq!(vault.path(), path.as_path());
+    assert!(vault_exists(&path));
+
+    let raw = fs::read(&path).expect("read vault");
+    assert_eq!(&raw[..8], VAULT_MAGIC);
+    assert_eq!(
+        u32::from_le_bytes(raw[M_COST_OFFSET..M_COST_OFFSET + 4].try_into().unwrap()),
+        TEST_M_COST_KIB
+    );
+    assert_eq!(
+        u32::from_le_bytes(raw[T_COST_OFFSET..T_COST_OFFSET + 4].try_into().unwrap()),
+        TEST_T_COST
+    );
+    assert_eq!(
+        u32::from_le_bytes(raw[P_COST_OFFSET..P_COST_OFFSET + 4].try_into().unwrap()),
+        TEST_P_COST
+    );
+    let raw_text = String::from_utf8_lossy(&raw);
+    assert!(!raw_text.contains("Алиса"));
+    assert!(!raw_text.contains("display_name"));
+
+    let (unlocked, loaded): (Vault, AppStateFixture) = unlock(&path, passphrase).expect("unlock");
+    assert_eq!(unlocked.path(), path.as_path());
+    assert_eq!(loaded, state);
+}
+
+#[test]
+fn vault_public_default_params_create_and_unlock() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("default.vault");
+    let passphrase = "default-params-vault-passphrase";
+    let state = AppStateFixture::sample();
+
+    let vault = create(&path, passphrase, &state).expect("public create");
+    assert_eq!(vault.path(), path.as_path());
+
+    let raw = fs::read(&path).expect("read vault");
+    assert_eq!(&raw[..8], VAULT_MAGIC);
+    assert_eq!(
+        u32::from_le_bytes(raw[M_COST_OFFSET..M_COST_OFFSET + 4].try_into().unwrap()),
+        DEFAULT_ARGON2_M_COST_KIB
+    );
+    assert_eq!(
+        u32::from_le_bytes(raw[T_COST_OFFSET..T_COST_OFFSET + 4].try_into().unwrap()),
+        DEFAULT_ARGON2_T_COST
+    );
+    assert_eq!(
+        u32::from_le_bytes(raw[P_COST_OFFSET..P_COST_OFFSET + 4].try_into().unwrap()),
+        DEFAULT_ARGON2_P_COST
+    );
+
+    let (unlocked, loaded): (Vault, AppStateFixture) =
+        unlock(&path, passphrase).expect("public unlock");
+    assert_eq!(unlocked.path(), path.as_path());
+    assert_eq!(loaded, state);
+    assert_only_file(dir.path(), "default.vault");
+    #[cfg(unix)]
+    assert_mode_0600(&path);
+}
+
+#[test]
+fn vault_save_overwrite_and_reopen_with_new_value() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("session.vault");
+    let passphrase = "vault-save-passphrase";
+    let state = AppStateFixture::sample();
+
+    let vault = create_fast(&path, passphrase, &state);
+    let mut updated = state.clone();
+    updated.version = 2;
+    updated.display_name = "Боб".to_owned();
+    updated.history_enabled = true;
+    updated.peers.push("peer-onion-3".to_owned());
+
+    vault.save(&updated).expect("save updated value");
+
+    let raw = fs::read(&path).expect("read vault");
+    let raw_text = String::from_utf8_lossy(&raw);
+    assert!(!raw_text.contains("Боб"));
+    assert!(!raw_text.contains("display_name"));
+
+    let (reopened, loaded): (Vault, AppStateFixture) =
+        unlock(&path, passphrase).expect("reopen after save");
+    assert_eq!(loaded, updated);
+
+    // The reopened session can save again using its cached key.
+    let mut again = updated.clone();
+    again.version = 3;
+    reopened.save(&again).expect("save from reopened vault");
+    let loaded: AppStateFixture = load_encrypted(&path, passphrase).expect("load final");
+    assert_eq!(loaded, again);
+
+    assert_only_file(dir.path(), "session.vault");
+    #[cfg(unix)]
+    assert_mode_0600(&path);
+}
+
+#[test]
+fn vault_save_reuses_salt_changes_nonce_and_ciphertext() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("session.vault");
+    let passphrase = "cached-session-passphrase";
+    let state = AppStateFixture::sample();
+
+    let vault = create_fast(&path, passphrase, &state);
+    let before = fs::read(&path).expect("read initial vault");
+
+    // Saving the exact same value must still use a fresh nonce and produce a
+    // different ciphertext.
+    vault.save(&state).expect("save same value");
+    let after = fs::read(&path).expect("read saved vault");
+
+    assert_eq!(
+        before[SALT_OFFSET..SALT_OFFSET + SALT_LEN],
+        after[SALT_OFFSET..SALT_OFFSET + SALT_LEN],
+        "save must reuse the stored salt"
+    );
+    assert_eq!(
+        before[M_COST_OFFSET..NONCE_OFFSET],
+        after[M_COST_OFFSET..NONCE_OFFSET],
+        "save must reuse the stored Argon2 parameters"
+    );
+    assert_ne!(
+        before[NONCE_OFFSET..NONCE_OFFSET + NONCE_LEN],
+        after[NONCE_OFFSET..NONCE_OFFSET + NONCE_LEN],
+        "save must use a fresh nonce"
+    );
+    assert_ne!(
+        before[HEADER_LEN..],
+        after[HEADER_LEN..],
+        "save must re-encrypt the ciphertext"
+    );
+
+    // The rewritten blob remains decryptable with the original passphrase.
+    let loaded: AppStateFixture = load_encrypted(&path, passphrase).expect("load after save");
+    assert_eq!(loaded, state);
+    let (_, reopened_value): (Vault, AppStateFixture) =
+        unlock(&path, passphrase).expect("unlock after save");
+    assert_eq!(reopened_value, state);
+}
+
+#[test]
+fn vault_unlock_wrong_passphrase_and_tampering() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("session.vault");
+    let state = AppStateFixture::sample();
+    let vault = create_fast(&path, "right-vault-passphrase", &state);
+
+    assert!(matches!(
+        unlock::<AppStateFixture>(&path, "wrong-vault-passphrase"),
+        Err(StoreError::Crypto)
+    ));
+
+    // Tampering after a session save must fail authentication.
+    vault.save(&state).expect("save");
+    let mut tampered = fs::read(&path).expect("read vault");
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    fs::write(&path, &tampered).expect("write tampered");
+    assert!(matches!(
+        unlock::<AppStateFixture>(&path, "right-vault-passphrase"),
+        Err(StoreError::Crypto)
+    ));
+
+    // Bad headers map to InvalidFormat; missing files map to Io.
+    let mut bad_magic = fs::read(&path).expect("read vault");
+    bad_magic[0] = b'X';
+    fs::write(&path, &bad_magic).expect("write bad magic");
+    assert!(matches!(
+        unlock::<AppStateFixture>(&path, "right-vault-passphrase"),
+        Err(StoreError::InvalidFormat(_))
+    ));
+
+    let missing = dir.path().join("missing.vault");
+    assert!(matches!(
+        unlock::<AppStateFixture>(&missing, "right-vault-passphrase"),
+        Err(StoreError::Io(_))
+    ));
+}
+
+#[test]
+fn vault_debug_and_errors_redact_passphrase_and_key() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("session.vault");
+    let passphrase = "debug-secret-passphrase-xyz";
+    let state = AppStateFixture::sample();
+
+    let vault = create_fast(&path, passphrase, &state);
+    let key_hex: String = vault.key.iter().map(|byte| format!("{byte:02x}")).collect();
+    let rendered = format!("{vault:?}");
+    assert!(!rendered.contains(passphrase));
+    assert!(!rendered.contains(&key_hex));
+    assert!(rendered.contains("[redacted]"));
+
+    let err = unlock::<AppStateFixture>(&path, "wrong-debug-passphrase-xyz")
+        .expect_err("wrong passphrase must fail");
+    let rendered_err = format!("{err} {err:?}");
+    assert!(!rendered_err.contains(passphrase));
+    assert!(!rendered_err.contains("wrong-debug-passphrase-xyz"));
+    assert!(!rendered_err.contains(&key_hex));
+
+    // Error from an invalid header also must not leak secrets.
+    let bad_path = dir.path().join("bad.vault");
+    fs::write(&bad_path, b"garbage").expect("write garbage");
+    let err = unlock::<AppStateFixture>(&bad_path, passphrase).expect_err("bad header must fail");
+    let rendered_err = format!("{err} {err:?}");
+    assert!(!rendered_err.contains(passphrase));
+    assert!(!rendered_err.contains(&key_hex));
+}

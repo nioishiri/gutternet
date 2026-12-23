@@ -1,6 +1,36 @@
 //! Types shared between the OpenTUI frontend and the asynchronous backend.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
+
+/// A vault passphrase that redacts itself in `Debug` output and zeroizes its
+/// buffer on drop.
+#[derive(Clone)]
+pub struct Passphrase(String);
+
+impl Passphrase {
+    pub fn new(value: String) -> Self {
+        Self(value)
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Passphrase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl Drop for Passphrase {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
 
 /// Commands sent from the UI thread to the backend event loop.
 #[derive(Clone, Debug)]
@@ -17,6 +47,12 @@ pub enum UiCommand {
     ConfirmSas { chat_id: String, accept: bool },
     /// Queue a text message for a chat.
     SendText { chat_id: String, body: String },
+    /// Unlock an existing encrypted local vault.
+    UnlockVault { passphrase: Passphrase },
+    /// Create a new encrypted local vault with the given passphrase.
+    CreateVault { passphrase: Passphrase },
+    /// Continue without reading or writing a vault (ephemeral mode).
+    UseEphemeral,
     /// Stop all tasks and the managed Tor process.
     Shutdown,
 }
@@ -24,6 +60,7 @@ pub enum UiCommand {
 /// Events sent from the backend to the OpenTUI thread via `AppProxy`.
 #[derive(Clone, Debug)]
 pub enum BackendEvent {
+    Vault(VaultView),
     Tor(TorView),
     /// Full snapshot of all chats, in display order.
     Chats(Vec<ChatView>),
@@ -31,6 +68,20 @@ pub enum BackendEvent {
         level: NoticeLevel,
         text: String,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VaultView {
+    /// Startup probe before the backend knows whether a vault exists.
+    Initializing,
+    /// No vault file exists yet; offer creating one or continuing ephemerally.
+    Setup,
+    /// A vault exists and is waiting for the passphrase.
+    Locked,
+    /// Argon2id unlock or vault creation is running in a blocking thread.
+    Busy { exists: bool },
+    /// Vault is ready (or the app is running in ephemeral no-disk mode).
+    Unlocked { persistent: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,7 +137,7 @@ impl ChatPhase {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeliveryStatus {
     Queued,
     Sent,

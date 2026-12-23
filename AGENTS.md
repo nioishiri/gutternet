@@ -7,7 +7,9 @@ when your task needs them. Do not read every document in `docs/` up front.
 
 - **GutterNet** — terminal-first, metadata-minimizing P2P messenger over Tor.
 - **Status:** pre-alpha, **unaudited**. Never describe it as secure, anonymous by
-  default, production-ready, or audited.
+  default, production-ready, or audited. The encrypted vault is wired into `gt-app`
+  for verified contacts, pins, keys and optional history; there is no public/default
+  relay, release packaging, or key-change recovery UI yet.
 - **Stack:** Rust (edition 2024, MSRV 1.88), official OpenTUI 0.9.19 Rust crates
   (native Zig renderer, no JavaScript), isolated C Tor 0.4.9.x child process,
   SPAKE2, Noise XX, XChaCha20-Poly1305, Argon2id.
@@ -37,13 +39,16 @@ Local end-to-end demo (no anonymity, loopback TCP only):
 ```sh
 # terminal 1
 cargo run -p gt-relay -- --listen 127.0.0.1:7777
-# terminals 2 and 3
+# terminals 2 and 3 (use --ephemeral to skip vault prompts, or the same --data-dir for restart tests)
 cargo run -p gt-app -- --local --relay 127.0.0.1:7777   # code-word mode
 cargo run -p gt-app -- --local                          # invite mode (no relay)
 ```
 
 Real Tor mode (system `tor` required; `--relay` / `GUTTERNET_RELAY` = relay
 `.onion[:port]`; default port 80): `cargo run -p gt-app -- --relay <onion> [--data-dir <dir>]`.
+`--ephemeral` disables the vault; `--history` opts into persisted message history
+(default off, incompatible with `--ephemeral`). The vault lives at
+`<data-dir>/vault.json.enc`; Tor state lives under the same data dir.
 Release relay: `cargo build --release -p gt-relay` (does not need OpenTUI).
 
 ## Repository map
@@ -63,14 +68,16 @@ crates/
     onion.rs     OnionService parsing/validation
   gt-relay/   untrusted in-memory rendezvous. Entry: src/lib.rs + src/main.rs (bin gutternet-relay)
     RelayServer, client_join, RelayConn, framing helpers
-  gt-store/   encrypted local vault container (NOT wired into gt-app yet). Entry: src/lib.rs
-    encrypt_bytes/decrypt_bytes, save_encrypted/load_encrypted, save_json_atomic/load_json
-  gt-app/     binary `gutternet`: OpenTUI frontend + async backend
-    main.rs      CLI (--relay, --local, --tor-bin, --data-dir, --bootstrap-timeout-secs)
-    ui.rs        OpenTUI widgets, panels, key handling, rendering of ChatView snapshots
-    backend.rs   actor: Tor startup, UI command handling, per-chat tasks, direct supervisor
+  gt-store/   encrypted local vault container + unlocked session API. Entry: src/lib.rs
+    encrypt_bytes/decrypt_bytes, save_encrypted/load_encrypted, save_json_atomic/load_json,
+    create/unlock/Vault::{path,save} (Argon2id once, cached key + fresh nonce per save)
+  gt-app/     binary `gutternet`: OpenTUI frontend + async backend + vault integration
+    main.rs      CLI (--relay, --local, --tor-bin, --data-dir, --bootstrap-timeout-secs, --ephemeral, --history)
+    ui.rs        OpenTUI widgets, panels, key handling, vault setup/unlock prompts, ChatView rendering
+    backend.rs   actor: Tor startup, vault lifecycle, restore/reconnect, per-chat tasks, direct supervisor
+    storage.rs   versioned AppState/SavedChat JSON payload, validation, restore views, ContactInfo
     net.rs       Net::{Tor,Local}, RelayTarget parsing, BoxStream transport abstraction
-    model.rs     UiCommand, BackendEvent, ChatView, ChatPhase, DeliveryStatus
+    model.rs     UiCommand, BackendEvent, ChatView, ChatPhase, DeliveryStatus, VaultView
 docs/         PROTOCOL.md, ARCHITECTURE.md, THREAT_MODEL.md, ROADMAP.md, DEPLOYMENT.md, adr/, ...
 deploy/       systemd unit + torrc snippet + relay deployment steps
 scripts/      fetch-opentui.sh
@@ -84,10 +91,10 @@ scripts/      fetch-opentui.sh
 |---|---|---|
 | Protocol / crypto / pairing | `docs/PROTOCOL.md`, `crates/gt-core/src/{pairing,noise}.rs` | THREAT_MODEL, ADRs, README.ru |
 | UI panels, keys, layout | `crates/gt-app/src/ui.rs`, `model.rs` | gt-tor internals, deploy |
-| Chat lifecycle, reconnect, outbox | `crates/gt-app/src/backend.rs` (`run_code`, `run_invite_*`, `run_direct`), `net.rs`, `model.rs` | THREAT_MODEL, ADRs |
+| Chat lifecycle, reconnect, outbox | `crates/gt-app/src/backend.rs` (`run_code`, `run_invite_*`, `run_direct`, restore), `storage.rs`, `net.rs`, `model.rs` | THREAT_MODEL, ADRs |
 | Relay server/client | `docs/PROTOCOL.md` §2, `crates/gt-relay/src/lib.rs`, `tests/relay.rs` | gt-app UI |
 | Tor process, onion services | `crates/gt-tor/src/tor.rs`, `control.rs`, `socks.rs`, `onion.rs`; ADR 0002 | gt-app UI |
-| Vault | `crates/gt-store/src/lib.rs`, `docs/PROTOCOL.md` §6 | gt-app backend |
+| Vault | `crates/gt-store/src/lib.rs`, `crates/gt-app/src/storage.rs`, `docs/PROTOCOL.md` §6 | THREAT_MODEL, ADR 0003 |
 | Relay deployment | `deploy/`, `docs/DEPLOYMENT.md` | gt-core, gt-store |
 | Security claims / disclosure | `docs/THREAT_MODEL.md`, `SECURITY.md`, `README.md` | Russian README only for RU text |
 | Architecture rationale | `docs/ARCHITECTURE.md`, `docs/adr/` | — |
@@ -115,6 +122,11 @@ instead of reading them whole. For large files, `rg` for the symbol first.
   Do not add simultaneous A→B dialing without updating protocol/tests.
 - Invite: dialer sends `AUTH <token>\n`, listener replies `OK\n`; listener pins first
   key that completes handshake; token is reused for reconnects while the chat is open.
+- Vault: `<data-dir>/vault.json.enc`, `GTVAULT1` format unchanged; `gt_store::create`/`unlock`
+  run Argon2id once and `Vault::save` reuses the cached key with a fresh 24-byte nonce.
+  Never persist pairing codes, invite tokens, unfinished pairing sessions or the outbox.
+  Verified contacts restore on unlock and reconnect without relay/code/token/`AUTH`;
+  changed peer keys are rejected across restarts (`IdentityMismatch`), no reset UI yet.
 - `PeerHello` allows a non-`.onion` host (needed for `--local` 127.0.0.1); `Invite`
   validates a strict 56-char v3 `.onion` + port + token.
 - Relay: only pairs by 6-digit slot and forwards opaque frames; no payload parsing,
@@ -123,7 +135,9 @@ instead of reading them whole. For large files, `rg` for the symbol first.
 
 **Safety / truthfulness:**
 - No custom cryptography, no new primitives without an explicit reviewed ADR.
-- Never log secrets, message bodies, pairing codes, onion private keys, or relay slots.
+- Never log secrets, message bodies, pairing codes, passphrases, vault keys/plaintext,
+  onion private keys, or relay slots; keep vault types redacted in `Debug`.
+- The vault does not encrypt Tor DataDirectory/torrc/cookie/logs; don't claim it does.
 - `--local` is dev-only, loopback TCP, **no anonymity**. Never expose it as production.
 - Do not claim "100% anonymous", "audited", "quantum-safe", or describe roadmap items
   as implemented. If behavior changes, update `PROTOCOL.md` and relevant docs in the same change.
@@ -132,18 +146,25 @@ instead of reading them whole. For large files, `rg` for the symbol first.
 
 ## Current gaps (do not assume these exist)
 
-- `gt-store` is implemented and tested but **not wired** into `gt-app`; chats, pins and
-  the outbox are in memory only and vanish on restart.
+- Vault integration exists: verified contacts/pins/keys and optional `--history` persist
+  in `<data-dir>/vault.json.enc`; `--ephemeral` keeps everything in memory. Still missing:
+  key-change reset/recovery UX (changed keys are rejected with no reset UI), passphrase
+  rekey/change, and localization.
+- Pairing codes, invite tokens, unfinished sessions and the in-memory outbox are never
+  persisted; restored chats do not retransmit the outbox.
 - No public relay baked in (`DEFAULT_RELAY = None`); code-word mode needs `--relay`.
 - No bundled/self-contained Tor runtime or release packaging yet; system `tor` is required.
 - Tor network egress in the current dev sandbox stalls at 10% bootstrap, so live
   onion-to-onion E2E has not been verified there. `gt-tor` control operations were
-  verified against a live tor process; local `--local` E2E was verified via tmux.
+  verified against a live tor process; local `--local` E2E (including restart reconnect
+  with history) was exercised manually.
 - No offline store-and-forward, files, groups, multi-device, PQ, Tor client auth, or bridges UI.
-- No automated UI tests or Tor E2E in CI; `gt-app` has a few unit tests. CI runs
-  fmt, clippy and the default test suite on GitHub Actions.
-- Open GitHub tasks: #1 public relay/VPS + DEFAULT_RELAY, #2 wire vault, #3 real Tor E2E
-  and bridges, #4 out-of-box packaging, #5 offline mailbox + ratchet, #6 tests/l10n/UX.
+- No automated UI tests or real Tor E2E in CI; `gt-app` has 11 unit tests (storage,
+  validation, local saved-contact reconnect/changed-key rejection) and `gt-store` has 20.
+  CI runs fmt, clippy and the default test suite on GitHub Actions.
+- GitHub tasks: #2 vault wiring is implemented in tree; still open: #1 public relay/VPS +
+  DEFAULT_RELAY, #3 real Tor E2E and bridges, #4 out-of-box packaging, #5 offline mailbox
+  + ratchet, #6 tests/l10n/UX.
 
 ## Change checklist
 

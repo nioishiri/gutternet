@@ -14,8 +14,9 @@
 //! swapped header magic is rejected.
 
 use std::ffi::OsString;
+use std::fmt;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, Payload};
@@ -118,9 +119,10 @@ fn derive_key(
     Ok(key)
 }
 
-fn encrypt_bytes_with_params(
+fn encrypt_with_key(
     plaintext: &[u8],
-    passphrase: &str,
+    key: &[u8; KEY_LEN],
+    salt: &[u8; SALT_LEN],
     m_cost_kib: u32,
     t_cost: u32,
     p_cost: u32,
@@ -128,12 +130,9 @@ fn encrypt_bytes_with_params(
     validate_params(m_cost_kib, t_cost, p_cost)?;
 
     let mut rng = OsRng;
-    let mut salt = [0u8; SALT_LEN];
-    rng.fill_bytes(&mut salt);
     let mut nonce = [0u8; NONCE_LEN];
     rng.fill_bytes(&mut nonce);
 
-    let key = derive_key(passphrase, &salt, m_cost_kib, t_cost, p_cost)?;
     let cipher = XChaCha20Poly1305::new_from_slice(&key[..]).map_err(|_| StoreError::Crypto)?;
     let ciphertext = cipher
         .encrypt(
@@ -147,7 +146,7 @@ fn encrypt_bytes_with_params(
 
     let mut blob = Vec::with_capacity(HEADER_LEN + ciphertext.len());
     blob.extend_from_slice(&VAULT_MAGIC[..]);
-    blob.extend_from_slice(&salt);
+    blob.extend_from_slice(salt);
     blob.extend_from_slice(&m_cost_kib.to_le_bytes());
     blob.extend_from_slice(&t_cost.to_le_bytes());
     blob.extend_from_slice(&p_cost.to_le_bytes());
@@ -156,24 +155,33 @@ fn encrypt_bytes_with_params(
     Ok(blob)
 }
 
-/// Encrypts `plaintext` with a key derived from `passphrase` using default
-/// Argon2id parameters (64 MiB, t=3, p=1) and XChaCha20-Poly1305.
-pub fn encrypt_bytes(plaintext: &[u8], passphrase: &str) -> Result<Vec<u8>> {
-    encrypt_bytes_with_params(
-        plaintext,
-        passphrase,
-        DEFAULT_ARGON2_M_COST_KIB,
-        DEFAULT_ARGON2_T_COST,
-        DEFAULT_ARGON2_P_COST,
-    )
+fn encrypt_bytes_with_params(
+    plaintext: &[u8],
+    passphrase: &str,
+    m_cost_kib: u32,
+    t_cost: u32,
+    p_cost: u32,
+) -> Result<Vec<u8>> {
+    validate_params(m_cost_kib, t_cost, p_cost)?;
+
+    let mut rng = OsRng;
+    let mut salt = [0u8; SALT_LEN];
+    rng.fill_bytes(&mut salt);
+
+    let key = derive_key(passphrase, &salt, m_cost_kib, t_cost, p_cost)?;
+    encrypt_with_key(plaintext, &key, &salt, m_cost_kib, t_cost, p_cost)
 }
 
-/// Decrypts a blob produced by [`encrypt_bytes`].
-///
-/// A wrong passphrase and a tampered blob are reported as
-/// [`StoreError::Crypto`]; malformed or out-of-range headers are reported as
-/// [`StoreError::InvalidFormat`] before any expensive key derivation happens.
-pub fn decrypt_bytes(blob: &[u8], passphrase: &str) -> Result<Vec<u8>> {
+struct ParsedHeader<'a> {
+    salt: [u8; SALT_LEN],
+    m_cost_kib: u32,
+    t_cost: u32,
+    p_cost: u32,
+    nonce: [u8; NONCE_LEN],
+    ciphertext: &'a [u8],
+}
+
+fn parse_header(blob: &[u8]) -> Result<ParsedHeader<'_>> {
     if blob.len() < MIN_BLOB_LEN {
         return Err(StoreError::InvalidFormat("blob is too short"));
     }
@@ -181,7 +189,7 @@ pub fn decrypt_bytes(blob: &[u8], passphrase: &str) -> Result<Vec<u8>> {
         return Err(StoreError::InvalidFormat("bad magic"));
     }
 
-    let salt: &[u8; SALT_LEN] = blob[SALT_OFFSET..SALT_OFFSET + SALT_LEN]
+    let salt: [u8; SALT_LEN] = blob[SALT_OFFSET..SALT_OFFSET + SALT_LEN]
         .try_into()
         .map_err(|_| StoreError::InvalidFormat("truncated salt"))?;
 
@@ -202,22 +210,60 @@ pub fn decrypt_bytes(blob: &[u8], passphrase: &str) -> Result<Vec<u8>> {
     );
     validate_params(m_cost_kib, t_cost, p_cost)?;
 
-    let nonce: &[u8; NONCE_LEN] = blob[NONCE_OFFSET..NONCE_OFFSET + NONCE_LEN]
+    let nonce: [u8; NONCE_LEN] = blob[NONCE_OFFSET..NONCE_OFFSET + NONCE_LEN]
         .try_into()
         .map_err(|_| StoreError::InvalidFormat("truncated nonce"))?;
-    let ciphertext = &blob[HEADER_LEN..];
 
-    let key = derive_key(passphrase, salt, m_cost_kib, t_cost, p_cost)?;
+    Ok(ParsedHeader {
+        salt,
+        m_cost_kib,
+        t_cost,
+        p_cost,
+        nonce,
+        ciphertext: &blob[HEADER_LEN..],
+    })
+}
+
+fn decrypt_with_key(header: &ParsedHeader<'_>, key: &[u8; KEY_LEN]) -> Result<Vec<u8>> {
     let cipher = XChaCha20Poly1305::new_from_slice(&key[..]).map_err(|_| StoreError::Crypto)?;
     cipher
         .decrypt(
-            XNonce::from_slice(nonce),
+            XNonce::from_slice(&header.nonce),
             Payload {
-                msg: ciphertext,
+                msg: header.ciphertext,
                 aad: &VAULT_MAGIC[..],
             },
         )
         .map_err(|_| StoreError::Crypto)
+}
+
+/// Encrypts `plaintext` with a key derived from `passphrase` using default
+/// Argon2id parameters (64 MiB, t=3, p=1) and XChaCha20-Poly1305.
+pub fn encrypt_bytes(plaintext: &[u8], passphrase: &str) -> Result<Vec<u8>> {
+    encrypt_bytes_with_params(
+        plaintext,
+        passphrase,
+        DEFAULT_ARGON2_M_COST_KIB,
+        DEFAULT_ARGON2_T_COST,
+        DEFAULT_ARGON2_P_COST,
+    )
+}
+
+/// Decrypts a blob produced by [`encrypt_bytes`].
+///
+/// A wrong passphrase and a tampered blob are reported as
+/// [`StoreError::Crypto`]; malformed or out-of-range headers are reported as
+/// [`StoreError::InvalidFormat`] before any expensive key derivation happens.
+pub fn decrypt_bytes(blob: &[u8], passphrase: &str) -> Result<Vec<u8>> {
+    let header = parse_header(blob)?;
+    let key = derive_key(
+        passphrase,
+        &header.salt,
+        header.m_cost_kib,
+        header.t_cost,
+        header.p_cost,
+    )?;
+    decrypt_with_key(&header, &key)
 }
 
 fn open_private_new(path: &Path) -> std::io::Result<std::fs::File> {
@@ -323,6 +369,129 @@ pub fn load_encrypted<T: DeserializeOwned>(path: &Path, passphrase: &str) -> Res
     let blob = std::fs::read(path)?;
     let plaintext = Zeroizing::new(decrypt_bytes(&blob, passphrase)?);
     Ok(serde_json::from_slice(&plaintext[..])?)
+}
+
+/// An unlocked vault session that keeps the derived key in memory so repeated
+/// saves do not re-run Argon2.
+///
+/// The cached key is zeroized on drop. Neither `Debug` output nor error
+/// messages expose the passphrase or derived key.
+pub struct Vault {
+    path: PathBuf,
+    salt: [u8; SALT_LEN],
+    m_cost_kib: u32,
+    t_cost: u32,
+    p_cost: u32,
+    key: Zeroizing<[u8; KEY_LEN]>,
+}
+
+impl fmt::Debug for Vault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Vault")
+            .field("path", &self.path)
+            .field("m_cost_kib", &self.m_cost_kib)
+            .field("t_cost", &self.t_cost)
+            .field("p_cost", &self.p_cost)
+            .field("key", &"[redacted]")
+            .finish()
+    }
+}
+
+impl Vault {
+    /// Path of the encrypted vault file backing this session.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Serializes `value` to JSON, encrypts it with the cached key and a fresh
+    /// random nonce, and atomically rewrites the vault file using the same
+    /// salt and Argon2 parameters from the header.
+    pub fn save<T: Serialize>(&self, value: &T) -> Result<()> {
+        let json = Zeroizing::new(serde_json::to_vec(value)?);
+        let blob = encrypt_with_key(
+            &json[..],
+            &self.key,
+            &self.salt,
+            self.m_cost_kib,
+            self.t_cost,
+            self.p_cost,
+        )?;
+        atomic_write(&self.path, &blob)
+    }
+}
+
+fn create_with_params<T: Serialize>(
+    path: &Path,
+    passphrase: &str,
+    value: &T,
+    m_cost_kib: u32,
+    t_cost: u32,
+    p_cost: u32,
+) -> Result<Vault> {
+    validate_params(m_cost_kib, t_cost, p_cost)?;
+
+    let mut rng = OsRng;
+    let mut salt = [0u8; SALT_LEN];
+    rng.fill_bytes(&mut salt);
+
+    let key = derive_key(passphrase, &salt, m_cost_kib, t_cost, p_cost)?;
+    let json = Zeroizing::new(serde_json::to_vec(value)?);
+    let blob = encrypt_with_key(&json[..], &key, &salt, m_cost_kib, t_cost, p_cost)?;
+    atomic_write(path, &blob)?;
+
+    Ok(Vault {
+        path: path.to_path_buf(),
+        salt,
+        m_cost_kib,
+        t_cost,
+        p_cost,
+        key,
+    })
+}
+
+/// Creates a new encrypted vault at `path` containing `value`, using default
+/// Argon2id parameters (64 MiB, t=3, p=1), a random salt and nonce, and an
+/// atomic mode-`0600` write. Returns an unlocked [`Vault`] session.
+pub fn create<T: Serialize>(path: &Path, passphrase: &str, value: &T) -> Result<Vault> {
+    create_with_params(
+        path,
+        passphrase,
+        value,
+        DEFAULT_ARGON2_M_COST_KIB,
+        DEFAULT_ARGON2_T_COST,
+        DEFAULT_ARGON2_P_COST,
+    )
+}
+
+/// Opens an existing encrypted vault, validates its header and parameter
+/// bounds, derives the key once with the stored salt/params, decrypts and
+/// deserializes its JSON into `T`.
+///
+/// A missing file yields [`StoreError::Io`]; malformed headers yield
+/// [`StoreError::InvalidFormat`]; a wrong passphrase or tampered data yields
+/// [`StoreError::Crypto`].
+pub fn unlock<T: DeserializeOwned>(path: &Path, passphrase: &str) -> Result<(Vault, T)> {
+    let blob = std::fs::read(path)?;
+    let header = parse_header(&blob)?;
+    let key = derive_key(
+        passphrase,
+        &header.salt,
+        header.m_cost_kib,
+        header.t_cost,
+        header.p_cost,
+    )?;
+    let plaintext = Zeroizing::new(decrypt_with_key(&header, &key)?);
+    let value = serde_json::from_slice(&plaintext[..])?;
+
+    let vault = Vault {
+        path: path.to_path_buf(),
+        salt: header.salt,
+        m_cost_kib: header.m_cost_kib,
+        t_cost: header.t_cost,
+        p_cost: header.p_cost,
+        key,
+    };
+    Ok((vault, value))
 }
 
 /// Atomically writes non-secret JSON to `path` (mode `0600` on Unix).
