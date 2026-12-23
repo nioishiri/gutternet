@@ -4,13 +4,14 @@
 
 GutterNet is a terminal peer-to-peer messenger that minimizes metadata by running over Tor. Two peers pair with a short human-readable code, run a password-authenticated key exchange through an untrusted rendezvous relay, and then talk directly over a Noise-encrypted onion-to-onion channel. There is no account, phone number, email address, or server-side inbox.
 
-The protocol is a working draft ([`docs/PROTOCOL.md`](docs/PROTOCOL.md)). The client and core crates exist, with tests for the protocol, relay, vault and Tor layers, and the encrypted local vault is wired into the client for verified contacts, pins, keys and optional history. Nothing has been released, there is no default public relay, and no external audit has happened. Anything marked *planned* is not implemented yet. Do not treat this as production software, and do not rely on it for anonymity.
+The protocol is a working draft ([`docs/PROTOCOL.md`](docs/PROTOCOL.md)). The client and core crates exist, with tests for the protocol, relay, vault and Tor layers, and the encrypted local vault is wired into the client for verified contacts, pins, keys and optional history. Nothing has been released, no external audit has happened, and the only default public relay is a single best-effort pre-alpha onion service. Anything marked *planned* is not implemented yet. Do not treat this as production software, and do not rely on it for anonymity.
 
 ## Current status
 
 - **Pre-alpha, no releases, no external security audit.** The wire format, on-disk format and CLI may change without notice.
 - **Implemented and tested:** `gt-core` (pairing codes, framing, SPAKE2, sealed hello, SAS, Noise XX channel, invites), `gt-relay` (relay server/client), `gt-store` (encrypted vault container and unlocked session API), `gt-tor` (isolated C Tor child process, SOCKS5, v3 onion services via Tor's ControlPort), and `gt-app` (OpenTUI frontend, async backend, CLI, encrypted vault integration with persistent verified contacts/pins/keys, optional history, saved-contact reconnect).
-- **Not yet shipped:** a default public relay (`DEFAULT_RELAY` is `None`), bundled Tor runtime in releases, a video-free OpenTUI native build, automated UI/end-to-end tests, real-Tor end-to-end tests in CI, and a key-change recovery/localization UX.
+- **Default rendezvous relay:** a single best-effort public onion relay is baked in as `DEFAULT_RELAY` for code-word pairing; `--relay` and `GUTTERNET_RELAY` override it, and invite mode needs no relay. There is no high availability and no public uptime guarantee.
+- **Not yet shipped:** bundled Tor runtime in releases, a video-free OpenTUI native build, automated UI/end-to-end tests, real-Tor end-to-end tests in CI, and a key-change recovery/localization UX.
 - **Design target for v1:** 1:1 text chat, both peers online, Linux x86_64 first.
 - **Planned, not in v1:** offline delivery / store-and-forward mailboxes, file transfer, group chats, multi-device support, post-quantum hybrids, Tor client authorization for chat onion services, bridges UI, cover traffic.
 - The code-word flow uses SPAKE2 and a manually compared SAS; the invite flow skips SPAKE2 and relies on a secret onion address plus a one-time token. See [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) for the boundaries.
@@ -140,7 +141,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-The real-Tor test is marked ignored because it needs a `tor` binary and Tor network access (`cargo test -p gt-tor --test real_tor -- --ignored`). The CI workflow runs fmt, clippy and the default test suite; automated UI and end-to-end tests are not written yet (`gt-app` has 11 unit tests covering relay/invite parsing, storage validation/restore, and local saved-contact reconnect with changed-key rejection; `gt-store` has 20). Manual local invite and code flows, including restart reconnect with history, were exercised.
+The real-Tor test is marked ignored because it needs a `tor` binary and Tor network access (`cargo test -p gt-tor --test real_tor -- --ignored`). The CI workflow runs fmt, clippy and the default test suite; automated UI and end-to-end tests are not written yet (`gt-app` has 13 unit tests covering relay/invite parsing, storage validation/restore, and local saved-contact reconnect with changed-key rejection; `gt-store` has 20). Manual local invite and code flows, including restart reconnect with history, were exercised.
 
 ## Documentation
 

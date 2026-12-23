@@ -54,7 +54,7 @@ In scope:
 
 Out of scope (see [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) for the full model):
 
-- Known limitations that are part of the documented v1 design or current pre-alpha wiring: no offline delivery/store-and-forward, no file transfer, no groups, no multi-device support, no post-quantum hybrids, no Tor client authorization for chat onion services in v1, no bridges UI, no cover traffic, single profile/device, no audit. In the current backend pins and chat state are in-memory only, the vault crate is not wired into `gt-app`, the invite token is not rotated after first use, and `DEFAULT_RELAY` is unset.
+- Known limitations that are part of the documented v1 design or current pre-alpha wiring: no offline delivery/store-and-forward, no file transfer, no groups, no multi-device support, no post-quantum hybrids, no Tor client authorization for chat onion services in v1, no bridges UI, no cover traffic, single profile/device, no audit. In the current backend the invite token is not rotated after first use, and code-word pairing defaults to a single best-effort public onion relay with no high-availability guarantee.
 - Attacks that require a compromised operating system, malware on the device, physical access to an unlocked session, or a malicious terminal.
 - The relay operator's own logging practices; the protocol does not control what an operator logs, although the current relay code emits only generic messages.
 - Global traffic correlation, Tor-level deanonymization, and attacks on the Tor network or C Tor itself. Report those upstream to the Tor Project, and tell us if GutterNet makes them worse.

@@ -229,4 +229,13 @@ mod tests {
                 .is_loopback_literal()
         );
     }
+
+    #[test]
+    fn default_relay_is_valid_onion() {
+        let raw = crate::backend::DEFAULT_RELAY.expect("default relay is baked in");
+        let target = RelayTarget::parse(raw).expect("default relay parses");
+        assert_eq!(target.host.len(), 62, "v3 onion hostname length");
+        assert!(target.host.ends_with(".onion"));
+        assert_eq!(target.port, 80);
+    }
 }

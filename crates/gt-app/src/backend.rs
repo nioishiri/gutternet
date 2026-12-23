@@ -36,9 +36,10 @@ const DIRECT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(25);
 const DIRECT_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_MESSAGE_CHARS: usize = 4000;
 
-/// Default relay baked into release builds. Kept empty until the public
-/// rendezvous relay is deployed; `--relay` / `GUTTERNET_RELAY` override it.
-pub const DEFAULT_RELAY: Option<&str> = None;
+/// Default relay baked into release builds (a single best-effort public onion
+/// service); `--relay` / `GUTTERNET_RELAY` override it.
+pub const DEFAULT_RELAY: Option<&str> =
+    Some("znl6tlmmfoo36agzygx67dfo54hovxvkeq4d7gdvqmkes4fhigpsscad.onion");
 
 #[derive(Clone, Debug)]
 pub struct BackendConfig {

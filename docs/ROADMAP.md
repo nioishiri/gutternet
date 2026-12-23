@@ -4,9 +4,9 @@ Status: pre-alpha, unaudited. This is a direction document, not a schedule. Ther
 
 ## Where the tree is now
 
-Already in the tree with tests: `gt-core` (protocol primitives, SPAKE2 pairing, sealed hello, SAS, Noise XX channel, invites, framing), `gt-relay` (relay server/client and binary), `gt-store` (encrypted vault container and unlocked session API), `gt-tor` (`SystemTor`: isolated C Tor process, SOCKS5, ephemeral v3 onion services via the control port), and `gt-app` (OpenTUI frontend, async backend, CLI, encrypted vault integration with persistent verified contacts/pins/keys, optional history, automatic saved-contact reconnect, 11 unit tests). Also present: `scripts/fetch-opentui.sh` and a GitHub Actions CI workflow (fmt, clippy, tests on Linux x64).
+Already in the tree with tests: `gt-core` (protocol primitives, SPAKE2 pairing, sealed hello, SAS, Noise XX channel, invites, framing), `gt-relay` (relay server/client and binary), `gt-store` (encrypted vault container and unlocked session API), `gt-tor` (`SystemTor`: isolated C Tor process, SOCKS5, ephemeral v3 onion services via the control port), and `gt-app` (OpenTUI frontend, async backend, CLI, encrypted vault integration with persistent verified contacts/pins/keys, optional history, automatic saved-contact reconnect, 13 unit tests). A single best-effort public onion relay is baked in as `DEFAULT_RELAY` (overridable with `--relay` / `GUTTERNET_RELAY`). Also present: `scripts/fetch-opentui.sh` and a GitHub Actions CI workflow (fmt, clippy, tests on Linux x64).
 
-Still missing for a usable MVP: a chosen default public relay, automated UI and real-Tor end-to-end tests, key-change recovery/localization UX, and release packaging (bundled Tor, video-free OpenTUI build, notices). Manual local invite and code flows, including restart reconnect with history, were exercised.
+Still missing for a usable MVP: automated UI and real-Tor end-to-end tests, key-change recovery/localization UX, and release packaging (bundled Tor, video-free OpenTUI build, notices). Manual local invite and code flows, including restart reconnect with history, were exercised.
 
 ## MVP (v0.1, current focus)
 
@@ -15,14 +15,14 @@ Goal: a usable 1:1 text chat between two online peers on Linux x86_64, pairing e
 Scope:
 
 - **Workspace and tooling**
-  - Done: workspace, pinned dependencies, `scripts/fetch-opentui.sh` (OpenTUI 0.9.19, checksum verified for linux-x64), CI baseline, client CLI (`--relay`, `--local`, `--tor-bin`, `--data-dir`, `--bootstrap-timeout-secs`, `--ephemeral`, `--history`; `GUTTERNET_RELAY` / `GUTTERNET_TOR_BIN` environment overrides).
-  - Remaining: choose a default public relay (`DEFAULT_RELAY`, currently `None`) and document it; no config file exists yet.
+  - Done: workspace, pinned dependencies, `scripts/fetch-opentui.sh` (OpenTUI 0.9.19, checksum verified for linux-x64), CI baseline, client CLI (`--relay`, `--local`, `--tor-bin`, `--data-dir`, `--bootstrap-timeout-secs`, `--ephemeral`, `--history`; `GUTTERNET_RELAY` / `GUTTERNET_TOR_BIN` environment overrides), default public onion relay baked in as `DEFAULT_RELAY` and documented.
+  - Remaining: no config file exists yet.
 - **`gt-core` — protocol v1**
   - Done: pairing code generation/normalization, SPAKE2 exchange, HKDF-SHA256 key separation, sealed hello, SAS derivation and format, Noise XX direct channel, prologue binding, pinned identity check, changed-key handling support, invite token/URI/prologue, framing and `ChatMessage` types; unit and end-to-end tests.
   - Remaining: document the app's 4000-character text cap in the protocol/UX docs.
 - **`gt-relay` — rendezvous relay and client**
-  - Done: `JOIN <nameplate>`, role assignment, verbatim forwarding, room/wait/frame limits, clean teardown, no payload/slot logging, client helpers, CLI flags (`--listen`, `--wait-timeout-secs`, `--max-rooms`), integration tests.
-  - Remaining: deploy and publish a default relay (Next), any tuning after real-world use.
+  - Done: `JOIN <nameplate>`, role assignment, verbatim forwarding, room/wait/frame limits, clean teardown, no payload/slot logging, client helpers, CLI flags (`--listen`, `--wait-timeout-secs`, `--max-rooms`), integration tests; default public onion relay deployed and published as `DEFAULT_RELAY`.
+  - Remaining: any tuning after real-world use, better availability/multiple relays (Later).
 - **`gt-tor` — isolated C Tor backend**
   - Done: managed child process, dedicated DataDirectory/torrc, loopback ephemeral SOCKS5 and cookie-authenticated ControlPort, SOCKS5 remote-DNS client, `ADD_ONION`/`DEL_ONION` ephemeral onion services, shutdown/drop handling, mock SOCKS tests and an ignored real-Tor test.
   - Remaining: `TorBackend` trait boundary for Arti, optional state-dir hardening review, CI job or manual procedure for the real-Tor test.
@@ -30,7 +30,7 @@ Scope:
   - Done: `GTVAULT1` binary format, Argon2id (64 MiB, t=3, p=1 defaults; 8 MiB–1 GiB, t 1–10, p 1–8 accepted), XChaCha20-Poly1305 with magic as AAD, atomic `0600` writes, unlocked session API (`create`, `unlock`, `Vault::path`, `Vault::save`) with cached key reused under a fresh nonce (zeroized on drop, redacted in `Debug`), 20 tests including session/tamper/wrong-passphrase/parameter/permission/redaction coverage.
   - Remaining: passphrase change/rekey and key-change recovery flows are not implemented; vault path/location is fixed as `<data-dir>/vault.json.enc`.
 - **`gt-app` — OpenTUI client**
-  - Done: OpenTUI frontend (`ui.rs`), CLI (`main.rs`), async backend: SAS confirmation gate, code pairing and invite flows, direct connection supervisor with retries, TOFU pinning with changed-key rejection, in-memory outbox until ack and retransmit on reconnect, loopback `--local` development transport, 4000-character message cap, relay address parsing (`host`, `host:port`, `[ipv6]:port`, default port 80) and `--relay`/`GUTTERNET_RELAY` resolution; encrypted vault integration (setup/unlock prompts, Argon2id in a blocking thread, `--ephemeral`, optional `--history`, versioned/validated `AppState`), persistence of verified contacts/pins/per-chat keys/listener onion keys, automatic saved-contact reconnect in code and invite modes, changed-key rejection across restarts, 11 unit tests (including storage and local reconnect).
+  - Done: OpenTUI frontend (`ui.rs`), CLI (`main.rs`), async backend: SAS confirmation gate, code pairing and invite flows, direct connection supervisor with retries, TOFU pinning with changed-key rejection, in-memory outbox until ack and retransmit on reconnect, loopback `--local` development transport, 4000-character message cap, relay address parsing (`host`, `host:port`, `[ipv6]:port`, default port 80) and `--relay`/`GUTTERNET_RELAY` resolution; encrypted vault integration (setup/unlock prompts, Argon2id in a blocking thread, `--ephemeral`, optional `--history`, versioned/validated `AppState`), persistence of verified contacts/pins/per-chat keys/listener onion keys, automatic saved-contact reconnect in code and invite modes, changed-key rejection across restarts, 13 unit tests (including storage and local reconnect).
   - Remaining: key-change reset/recovery UX (there is no reset-pin UI yet), automated UI and real-Tor end-to-end tests, UX polish (UI strings are in Russian; localization/consistency TBD), and UX around the invite safety code.
 - **Documentation and CI**
   - Done: protocol draft, threat model, architecture, deployment guide, ADRs, security policy, contributing guide, CI workflow.

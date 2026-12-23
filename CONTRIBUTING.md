@@ -35,7 +35,7 @@ cargo run -p gt-app
 ```
 
 - The relay binary accepts `--listen` (default `127.0.0.1:7777`), `--wait-timeout-secs` (default 600) and `--max-rooms` (default 4096); check `--help`.
-- The client (`gutternet`) accepts `--relay <addr>` (or `GUTTERNET_RELAY`), `--local`, `--tor-bin <path>` (or `GUTTERNET_TOR_BIN`), `--data-dir <path>` and `--bootstrap-timeout-secs <n>`; check `cargo run -p gt-app -- --help`. `DEFAULT_RELAY` is currently `None`, so code-word pairing needs a relay address; invite mode works without one. Without `--local` the client spawns its own system `tor` process. `--local` uses plain loopback TCP for development (no Tor, no anonymity) and requires a loopback relay for code-word pairing.
+- The client (`gutternet`) accepts `--relay <addr>` (or `GUTTERNET_RELAY`), `--local`, `--tor-bin <path>` (or `GUTTERNET_TOR_BIN`), `--data-dir <path>` and `--bootstrap-timeout-secs <n>`; check `cargo run -p gt-app -- --help`. `DEFAULT_RELAY` points to a single best-effort public onion relay, so code-word pairing works without extra flags; `--relay` / `GUTTERNET_RELAY` override it, and invite mode works without any relay. Without `--local` the client spawns its own system `tor` process. `--local` uses plain loopback TCP for development (no Tor, no anonymity) and requires a loopback relay for code-word pairing.
 - The client does not wire `gt-store` yet; chats and pins live in memory for the lifetime of the app.
 - Formatting/lints:
 

@@ -8,8 +8,9 @@ when your task needs them. Do not read every document in `docs/` up front.
 - **GutterNet** — terminal-first, metadata-minimizing P2P messenger over Tor.
 - **Status:** pre-alpha, **unaudited**. Never describe it as secure, anonymous by
   default, production-ready, or audited. The encrypted vault is wired into `gt-app`
-  for verified contacts, pins, keys and optional history; there is no public/default
-  relay, release packaging, or key-change recovery UI yet.
+  for verified contacts, pins, keys and optional history; a single best-effort
+  public onion relay is baked in as `DEFAULT_RELAY`, but release packaging and
+  key-change recovery UI are still missing.
 - **Stack:** Rust (edition 2024, MSRV 1.88), official OpenTUI 0.9.19 Rust crates
   (native Zig renderer, no JavaScript), isolated C Tor 0.4.9.x child process,
   SPAKE2, Noise XX, XChaCha20-Poly1305, Argon2id.
@@ -141,8 +142,8 @@ instead of reading them whole. For large files, `rg` for the symbol first.
 - `--local` is dev-only, loopback TCP, **no anonymity**. Never expose it as production.
 - Do not claim "100% anonymous", "audited", "quantum-safe", or describe roadmap items
   as implemented. If behavior changes, update `PROTOCOL.md` and relevant docs in the same change.
-- Public onion-only relay for rendezvous; `DEFAULT_RELAY` stays `None` until a real
-  public relay is deployed and baked in.
+- Public onion-only relay for rendezvous; `DEFAULT_RELAY` is a single best-effort
+  default onion relay (override with `--relay`/`GUTTERNET_RELAY`; no HA claim).
 
 ## Current gaps (do not assume these exist)
 
@@ -152,19 +153,21 @@ instead of reading them whole. For large files, `rg` for the symbol first.
   rekey/change, and localization.
 - Pairing codes, invite tokens, unfinished sessions and the in-memory outbox are never
   persisted; restored chats do not retransmit the outbox.
-- No public relay baked in (`DEFAULT_RELAY = None`); code-word mode needs `--relay`.
+- Default public onion relay is deployed and baked in (`DEFAULT_RELAY`); it is a
+  single in-memory instance with no HA or uptime guarantee. Code-word mode still
+  works in `--local` only with a loopback relay.
 - No bundled/self-contained Tor runtime or release packaging yet; system `tor` is required.
 - Tor network egress in the current dev sandbox stalls at 10% bootstrap, so live
   onion-to-onion E2E has not been verified there. `gt-tor` control operations were
   verified against a live tor process; local `--local` E2E (including restart reconnect
   with history) was exercised manually.
 - No offline store-and-forward, files, groups, multi-device, PQ, Tor client auth, or bridges UI.
-- No automated UI tests or real Tor E2E in CI; `gt-app` has 11 unit tests (storage,
-  validation, local saved-contact reconnect/changed-key rejection) and `gt-store` has 20.
-  CI runs fmt, clippy and the default test suite on GitHub Actions.
-- GitHub tasks: #2 vault wiring is implemented in tree; still open: #1 public relay/VPS +
-  DEFAULT_RELAY, #3 real Tor E2E and bridges, #4 out-of-box packaging, #5 offline mailbox
-  + ratchet, #6 tests/l10n/UX.
+- No automated UI tests or real Tor E2E in CI; `gt-app` has 13 unit tests (relay
+  parsing, storage, validation, local saved-contact reconnect/changed-key rejection)
+  and `gt-store` has 20. CI runs fmt, clippy and the default test suite on GitHub Actions.
+- GitHub tasks: #2 vault wiring is implemented in tree; #1 public relay + `DEFAULT_RELAY`
+  is deployed and baked in tree; still open: #3 real Tor E2E and bridges, #4 out-of-box
+  packaging, #5 offline mailbox + ratchet, #6 tests/l10n/UX.
 
 ## Change checklist
 

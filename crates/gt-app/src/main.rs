@@ -63,6 +63,10 @@ fn default_data_dir() -> PathBuf {
     PathBuf::from("./gutternet-data")
 }
 
+fn fallback_relay(local: bool) -> Option<&'static str> {
+    if local { None } else { DEFAULT_RELAY }
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
 
@@ -74,7 +78,7 @@ fn main() -> Result<()> {
                 .ok()
                 .filter(|s| !s.trim().is_empty())
         })
-        .or_else(|| DEFAULT_RELAY.map(str::to_string));
+        .or_else(|| fallback_relay(args.local).map(str::to_string));
     let relay = match relay_raw {
         Some(raw) => Some(
             RelayTarget::parse(&raw).with_context(|| format!("invalid relay address: {raw}"))?,
@@ -108,4 +112,15 @@ fn main() -> Result<()> {
     };
 
     ui::run_ui(config).map_err(|err| anyhow::anyhow!("OpenTUI error: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_mode_ignores_default_relay() {
+        assert_eq!(fallback_relay(true), None);
+        assert_eq!(fallback_relay(false), DEFAULT_RELAY);
+    }
 }

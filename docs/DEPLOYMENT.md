@@ -55,6 +55,7 @@ HiddenServicePort 80 127.0.0.1:7777
 Notes:
 
 - **Do not add `HiddenServiceAuthorizeClient` or `ClientAuth`.** The relay is a public rendezvous point; adding client authorization would make it unreachable for normal clients.
+- If the host network blocks direct Tor connections, configure a pluggable transport for Tor's own egress (for example `obfs4proxy` or `snowflake-client` with `UseBridges 1` in `torrc`). This only affects how the host's Tor client reaches the Tor network; the hidden service and client behavior are unchanged.
 - The hidden service directory must be owned by the user Tor runs as, with mode `0700`. On Debian/Ubuntu the Tor package user is usually `debian-tor`; on other distributions it may be `tor`. Either let Tor create the directory or pre-create it, for example:
   ```sh
   sudo install -d -m 0700 -o debian-tor -g debian-tor /var/lib/tor/gutternet-relay
@@ -132,7 +133,7 @@ It should show `127.0.0.1:7777`, not `0.0.0.0`. Do not open port 7777 in the hos
 
 Clients need the relay's onion hostname. In the current client code:
 
-- `DEFAULT_RELAY` in `crates/gt-app/src/backend.rs` is `None`; no public relay address is baked into the tree yet. **TODO:** once a public relay is deployed, set `DEFAULT_RELAY` (or a default list) and document it in release notes.
+- `DEFAULT_RELAY` in `crates/gt-app/src/backend.rs` is set to the current best-effort public relay `znl6tlmmfoo36agzygx67dfo54hovxvkeq4d7gdvqmkes4fhigpsscad.onion` (port 80). It is a single in-memory instance with no high availability or uptime guarantee; if it is moved or rotated, update the constant and docs together.
 - The `gutternet` CLI accepts `--relay <host[:port]>`, or the `GUTTERNET_RELAY` environment variable. Precedence is `--relay`, then `GUTTERNET_RELAY`, then `DEFAULT_RELAY` (see `crates/gt-app/src/main.rs`). There is no configuration file schema yet.
 - `RelayTarget::parse` in `crates/gt-app/src/net.rs` accepts `host`, `host:port`, or `[ipv6]:port` and defaults to port 80, matching the hidden service mapping above. For a Tor relay, use `<56-char-hostname>.onion` (port 80), for example `gutternet --relay <hostname>.onion` or `GUTTERNET_RELAY=<hostname>.onion gutternet`.
 - If no relay address is configured, the UI disables code-word pairing and points users to invite mode (`--relay <onion[:port]>`).
