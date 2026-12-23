@@ -16,6 +16,7 @@ base64.workspace = true
 clap.workspace = true
 gt-core = { path = "../gt-core" }
 gt-relay = { path = "../gt-relay" }
+gt-store = { path = "../gt-store" }
 gt-tor = { path = "../gt-tor" }
 opentui = { version = "=0.9.19", features = ["tokio"] }
 rand.workspace = true

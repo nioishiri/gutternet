@@ -3,6 +3,7 @@
 mod backend;
 mod model;
 mod net;
+mod storage;
 mod ui;
 
 use std::path::PathBuf;
@@ -35,9 +36,17 @@ struct Args {
     #[arg(long)]
     tor_bin: Option<PathBuf>,
 
-    /// Directory for Tor state and (in future) the encrypted vault.
+    /// Directory for Tor state and the encrypted vault.
     #[arg(long)]
     data_dir: Option<PathBuf>,
+
+    /// Work without the encrypted vault: do not read or write chats, pins or history.
+    #[arg(long)]
+    ephemeral: bool,
+
+    /// Persist message history in the encrypted vault (off by default).
+    #[arg(long)]
+    history: bool,
 
     /// Seconds to wait for Tor bootstrap before showing an error.
     #[arg(long, default_value_t = 180)]
@@ -80,6 +89,10 @@ fn main() -> Result<()> {
         bail!("--local only works with a loopback relay such as 127.0.0.1:7777");
     }
 
+    if args.ephemeral && args.history {
+        bail!("--history requires the encrypted vault and cannot be combined with --ephemeral");
+    }
+
     let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
     std::fs::create_dir_all(&data_dir)
         .with_context(|| format!("create data dir {}", data_dir.display()))?;
@@ -90,6 +103,8 @@ fn main() -> Result<()> {
         tor_bin: args.tor_bin,
         data_dir,
         bootstrap_timeout: Duration::from_secs(args.bootstrap_timeout_secs),
+        ephemeral: args.ephemeral,
+        history: args.history,
     };
 
     ui::run_ui(config).map_err(|err| anyhow::anyhow!("OpenTUI error: {err}"))

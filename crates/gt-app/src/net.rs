@@ -103,7 +103,23 @@ impl Net {
 
     /// Bind a loopback listener for an inbound chat connection.
     pub async fn bind_listener(&self) -> Result<(TcpListener, SocketAddr)> {
-        let listener = TcpListener::bind("127.0.0.1:0")
+        self.bind_listener_at(None).await
+    }
+
+    /// Bind a loopback listener, optionally reusing a saved local port in
+    /// `--local` mode. In Tor mode the local listener port is always fresh;
+    /// the onion service maps port 80 to it.
+    pub async fn bind_listener_at(
+        &self,
+        local_port: Option<u16>,
+    ) -> Result<(TcpListener, SocketAddr)> {
+        let port = if self.is_local() {
+            local_port.unwrap_or(0)
+        } else {
+            0
+        };
+        let bind_addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let listener = TcpListener::bind(bind_addr)
             .await
             .context("bind loopback chat listener")?;
         let addr = listener.local_addr().context("read listener address")?;
@@ -112,10 +128,20 @@ impl Net {
 
     /// Expose a loopback listener through Tor (or pretend to in local mode).
     pub async fn publish_onion(&self, local_port: u16) -> Result<PublishedOnion> {
+        self.publish_onion_with_key(local_port, None).await
+    }
+
+    /// Publish or re-publish an onion service, reusing `private_key` when
+    /// restoring a saved listener contact.
+    pub async fn publish_onion_with_key(
+        &self,
+        local_port: u16,
+        private_key: Option<&str>,
+    ) -> Result<PublishedOnion> {
         match self {
             Net::Tor(tor) => {
                 let service = tor
-                    .publish_onion(local_port, None)
+                    .publish_onion(local_port, private_key)
                     .await
                     .context("publish onion service")?;
                 Ok(PublishedOnion {
