@@ -25,6 +25,7 @@ use gt_relay::{RelayRole, client_join};
 use gt_store::{StoreError, Vault}; // Vault session type used in VaultRuntime
 use gt_tor::{SystemTor, TorConfig};
 
+use crate::i18n::{Key, Lang};
 use crate::model::{
     BackendEvent, ChatMode, ChatPhase, ChatView, DeliveryStatus, MessageView, NoticeLevel,
     Passphrase, TorView, UiCommand, VaultView,
@@ -33,7 +34,15 @@ use crate::net::{BoxStream, Net, RelayTarget};
 use crate::storage::{AppState, ContactInfo, SavedChat, SavedOnion, SavedRole, VAULT_FILE_NAME};
 
 const DIRECT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(25);
+/// Retry interval for direct dials in production builds (~5 seconds).
+#[cfg(not(test))]
 const DIRECT_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+/// Unit tests exercise reconnect logic without waiting full production delays.
+#[cfg(test)]
+const DIRECT_RETRY_INTERVAL: Duration = Duration::from_millis(200);
+/// Short initial delay before the first dial, so a freshly published listener
+/// has time to start accepting. Retries after it use `DIRECT_RETRY_INTERVAL`.
+const DIRECT_INITIAL_DIAL_DELAY: Duration = Duration::from_millis(300);
 const MAX_MESSAGE_CHARS: usize = 4000;
 
 /// Default relay baked into release builds (a single best-effort public onion
@@ -50,6 +59,7 @@ pub struct BackendConfig {
     pub bootstrap_timeout: Duration,
     pub ephemeral: bool,
     pub history: bool,
+    pub lang: Lang,
 }
 
 /// Handle owned by the UI thread.
@@ -254,7 +264,7 @@ async fn run_backend(
             &proxy,
             BackendEvent::Notice {
                 level: NoticeLevel::Info,
-                text: "Эфемерный режим: контакты, пины и история не сохраняются на диск.".into(),
+                text: config.lang.tr(Key::EphemeralNotice).into(),
             },
         );
     }
@@ -304,6 +314,7 @@ async fn run_tor_start(config: BackendConfig, tx: UnboundedSender<InternalEvent>
         bootstrap_timeout: config.bootstrap_timeout,
         extra_torrc_lines: Vec::new(),
     };
+    let lang = config.lang;
     let tor = match SystemTor::start(tor_config).await {
         Ok(tor) => Arc::new(tor),
         Err(err) => {
@@ -326,17 +337,16 @@ async fn run_tor_start(config: BackendConfig, tx: UnboundedSender<InternalEvent>
             }
             Err(err) => {
                 if tokio::time::Instant::now() >= deadline {
-                    let _ = tx.send(InternalEvent::TorFailed(format!(
-                        "Tor bootstrap failed: {err:#}"
-                    )));
+                    let _ = tx.send(InternalEvent::TorFailed(
+                        lang.tor_bootstrap_failed(&format!("{err:#}")),
+                    ));
                     return;
                 }
             }
         }
         if tokio::time::Instant::now() >= deadline {
             let _ = tx.send(InternalEvent::TorFailed(
-                "Tor bootstrap timed out; the network may block Tor (bridges are a roadmap item)"
-                    .to_string(),
+                lang.tr(Key::TorBootstrapTimeout).to_string(),
             ));
             if let Ok(tor) = Arc::try_unwrap(tor) {
                 let _ = tor.shutdown().await;
@@ -365,6 +375,10 @@ impl Backend {
         false
     }
 
+    fn lang(&self) -> Lang {
+        self.config.lang
+    }
+
     fn vault_ready(&self) -> bool {
         matches!(
             self.vault,
@@ -376,10 +390,7 @@ impl Backend {
         if self.vault_ready() {
             true
         } else {
-            self.notice(
-                NoticeLevel::Error,
-                format!("{action}: хранилище ещё не разблокировано."),
-            );
+            self.notice(NoticeLevel::Error, self.lang().vault_not_ready(action));
             false
         }
     }
@@ -388,12 +399,7 @@ impl Backend {
         match &self.net {
             Some(net) => Some(net.clone()),
             None => {
-                self.notice(
-                    NoticeLevel::Error,
-                    format!(
-                        "{action}: Tor ещё не готов. Дождитесь подключения Tor или проверьте сеть."
-                    ),
-                );
+                self.notice(NoticeLevel::Error, self.lang().tor_not_ready(action));
                 None
             }
         }
@@ -426,7 +432,10 @@ impl Backend {
             _ => return,
         };
         if !exists {
-            self.notice(NoticeLevel::Error, "Хранилище ещё не создано.");
+            self.notice(
+                NoticeLevel::Error,
+                self.lang().tr(Key::NoticeVaultNotCreated),
+            );
             return;
         }
         self.vault_busy = true;
@@ -435,9 +444,10 @@ impl Backend {
             BackendEvent::Vault(VaultView::Busy { exists: true }),
         );
         let path = self.config.data_dir.join(VAULT_FILE_NAME);
+        let lang = self.config.lang;
         let result = tokio::task::spawn_blocking(move || -> Result<(Vault, AppState)> {
             let (vault, state) = gt_store::unlock::<AppState>(&path, passphrase.expose())?;
-            state.validate()?;
+            state.validate(lang)?;
             Ok((vault, state))
         })
         .await;
@@ -450,13 +460,14 @@ impl Backend {
                     &self.proxy,
                     BackendEvent::Vault(VaultView::Unlocked { persistent: true }),
                 );
-                self.notice(NoticeLevel::Info, "Хранилище разблокировано.");
+                self.notice(NoticeLevel::Info, self.lang().tr(Key::NoticeVaultUnlocked));
                 self.restore_saved_chats(saved_chats);
             }
             Ok(Err(err)) => {
+                let lang = self.config.lang;
                 let text = match err.downcast_ref::<StoreError>() {
-                    Some(StoreError::Io(_)) => format!("Не удалось открыть хранилище: {err:#}"),
-                    _ => "Неверный пароль или повреждённое хранилище.".to_string(),
+                    Some(StoreError::Io(_)) => lang.vault_open_error(&format!("{err:#}")),
+                    _ => lang.tr(Key::NoticeVaultWrongPassphrase).to_string(),
                 };
                 self.notice(NoticeLevel::Error, text);
                 send_event(&self.proxy, BackendEvent::Vault(VaultView::Locked));
@@ -464,7 +475,7 @@ impl Backend {
             Err(err) => {
                 self.notice(
                     NoticeLevel::Error,
-                    format!("Не удалось открыть хранилище: {err}"),
+                    self.lang().vault_open_error(&err.to_string()),
                 );
                 send_event(&self.proxy, BackendEvent::Vault(VaultView::Locked));
             }
@@ -495,19 +506,19 @@ impl Backend {
                     &self.proxy,
                     BackendEvent::Vault(VaultView::Unlocked { persistent: true }),
                 );
-                self.notice(NoticeLevel::Info, "Хранилище создано.");
+                self.notice(NoticeLevel::Info, self.lang().tr(Key::NoticeVaultCreated));
             }
             Ok(Err(err)) => {
                 self.notice(
                     NoticeLevel::Error,
-                    format!("Не удалось создать хранилище: {err:#}"),
+                    self.lang().vault_create_error(&format!("{err:#}")),
                 );
                 send_event(&self.proxy, BackendEvent::Vault(VaultView::Setup));
             }
             Err(err) => {
                 self.notice(
                     NoticeLevel::Error,
-                    format!("Не удалось создать хранилище: {err}"),
+                    self.lang().vault_create_error(&err.to_string()),
                 );
                 send_event(&self.proxy, BackendEvent::Vault(VaultView::Setup));
             }
@@ -523,26 +534,24 @@ impl Backend {
             &self.proxy,
             BackendEvent::Vault(VaultView::Unlocked { persistent: false }),
         );
-        self.notice(
-            NoticeLevel::Info,
-            "Эфемерный режим: контакты, пины и история не сохраняются на диск.",
-        );
+        self.notice(NoticeLevel::Info, self.lang().tr(Key::EphemeralNotice));
     }
 
     fn restore_saved_chats(&mut self, saved_chats: Vec<SavedChat>) {
+        let lang = self.lang();
         for saved in saved_chats {
-            let identity = match saved.identity() {
+            let identity = match saved.identity(lang) {
                 Ok(identity) => identity,
                 Err(err) => {
                     tracing::warn!(chat_id = %saved.id, error = %err, "skipping invalid saved chat");
                     self.notice(
                         NoticeLevel::Error,
-                        format!("Пропущен сохранённый чат {}: {err}", saved.id),
+                        lang.skipped_saved_chat(&saved.id, &err.to_string()),
                     );
                     continue;
                 }
             };
-            let view = saved.to_view();
+            let view = saved.to_view(lang);
             let chat_id = view.id.clone();
             let (task_tx, task_rx) = unbounded_channel();
             let seen_messages = saved.incoming_ids();
@@ -557,7 +566,7 @@ impl Backend {
             } else if let Some(err) = self.tor_failed.clone() {
                 if let Some(chat) = self.chats.last_mut() {
                     chat.view.phase = ChatPhase::Closed;
-                    chat.view.status_text = format!("Tor не запустился: {err}");
+                    chat.view.status_text = lang.tor_not_started(&err);
                 }
                 drop(task_rx);
             } else {
@@ -582,8 +591,10 @@ impl Backend {
     ) {
         let tx = self.internal_tx.clone();
         let task_chat_id = chat_id.clone();
+        let lang = self.lang();
         let handle = tokio::spawn(async move {
             run_chat_task(
+                lang,
                 task_chat_id,
                 identity,
                 ChatTaskKind::Saved { saved, net },
@@ -646,7 +657,7 @@ impl Backend {
         if let Some(err) = save_err {
             self.notice(
                 NoticeLevel::Error,
-                format!("Не удалось сохранить контакт в хранилище: {err}"),
+                self.lang().save_contact_error(&err.to_string()),
             );
         }
     }
@@ -673,50 +684,46 @@ impl Backend {
         if let Some(err) = save_err {
             self.notice(
                 NoticeLevel::Error,
-                format!("Не удалось сохранить историю в хранилище: {err}"),
+                self.lang().save_history_error(&err.to_string()),
             );
         }
     }
 
     async fn cmd_create_code(&mut self) {
-        if !self.vault_ready_or_notice("Кодовое слово") {
+        let lang = self.lang();
+        let action = lang.tr(Key::ActionCodeWord);
+        if !self.vault_ready_or_notice(action) {
             return;
         }
-        let Some(net) = self.net_or_notice("Кодовое слово") else {
+        let Some(net) = self.net_or_notice(action) else {
             return;
         };
         let Some(relay) = self.config.relay.clone() else {
-            self.notice(
-                NoticeLevel::Error,
-                "Rendezvous-relay не настроен. Запустите с --relay <onion[:port]> или используйте приглашение.",
-            );
+            self.notice(NoticeLevel::Error, lang.tr(Key::RelayNotConfiguredCode));
             return;
         };
         let code = match generate_pairing_code() {
             Ok(code) => code,
             Err(err) => {
-                self.notice(NoticeLevel::Error, format!("Не удалось создать код: {err}"));
+                self.notice(NoticeLevel::Error, lang.code_create_error(&err.to_string()));
                 return;
             }
         };
         let identity = match Identity::generate() {
             Ok(id) => id,
             Err(err) => {
-                self.notice(
-                    NoticeLevel::Error,
-                    format!("Не удалось создать ключи чата: {err}"),
-                );
+                self.notice(NoticeLevel::Error, lang.chat_keys_error(&err.to_string()));
                 return;
             }
         };
         let chat_id = random_hex(8);
-        let title = format!("Код {}", code.nameplate());
+        let title = lang.code_chat_title(code.nameplate());
         let view = ChatView {
             id: chat_id.clone(),
             title,
             mode: ChatMode::Code,
             phase: ChatPhase::WaitingPeer,
-            status_text: "Ожидание собеседника на relay…".to_string(),
+            status_text: lang.tr(Key::StatusWaitingPeerRelay).to_string(),
             key_mismatch: false,
             code: Some(code.display()),
             invite: None,
@@ -729,43 +736,39 @@ impl Backend {
     }
 
     async fn cmd_join_code(&mut self, raw: String) {
-        if !self.vault_ready_or_notice("Подключение по коду") {
+        let lang = self.lang();
+        let action = lang.tr(Key::ActionJoinCode);
+        if !self.vault_ready_or_notice(action) {
             return;
         }
-        let Some(net) = self.net_or_notice("Подключение по коду") else {
+        let Some(net) = self.net_or_notice(action) else {
             return;
         };
         let Some(relay) = self.config.relay.clone() else {
-            self.notice(
-                NoticeLevel::Error,
-                "Rendezvous-relay не настроен. Запустите с --relay <onion[:port]>.",
-            );
+            self.notice(NoticeLevel::Error, lang.tr(Key::RelayNotConfiguredJoin));
             return;
         };
         let code = match parse_pairing_code(&raw) {
             Ok(code) => code,
             Err(err) => {
-                self.notice(NoticeLevel::Error, format!("Неверный код: {err}"));
+                self.notice(NoticeLevel::Error, lang.invalid_code(&err.to_string()));
                 return;
             }
         };
         let identity = match Identity::generate() {
             Ok(id) => id,
             Err(err) => {
-                self.notice(
-                    NoticeLevel::Error,
-                    format!("Не удалось создать ключи чата: {err}"),
-                );
+                self.notice(NoticeLevel::Error, lang.chat_keys_error(&err.to_string()));
                 return;
             }
         };
         let chat_id = random_hex(8);
         let view = ChatView {
             id: chat_id.clone(),
-            title: format!("Код {}", code.nameplate()),
+            title: lang.code_chat_title(code.nameplate()),
             mode: ChatMode::Code,
             phase: ChatPhase::WaitingPeer,
-            status_text: "Подключение к relay и поиск собеседника…".to_string(),
+            status_text: lang.tr(Key::StatusJoinRelaySearch).to_string(),
             key_mismatch: false,
             code: Some(code.display()),
             invite: None,
@@ -778,19 +781,18 @@ impl Backend {
     }
 
     async fn cmd_create_invite(&mut self) {
-        if !self.vault_ready_or_notice("Приглашение") {
+        let lang = self.lang();
+        let action = lang.tr(Key::ActionInvite);
+        if !self.vault_ready_or_notice(action) {
             return;
         }
-        let Some(net) = self.net_or_notice("Приглашение") else {
+        let Some(net) = self.net_or_notice(action) else {
             return;
         };
         let identity = match Identity::generate() {
             Ok(id) => id,
             Err(err) => {
-                self.notice(
-                    NoticeLevel::Error,
-                    format!("Не удалось создать ключи чата: {err}"),
-                );
+                self.notice(NoticeLevel::Error, lang.chat_keys_error(&err.to_string()));
                 return;
             }
         };
@@ -803,10 +805,10 @@ impl Backend {
             + 1;
         let view = ChatView {
             id: chat_id.clone(),
-            title: format!("Приглашение #{n}"),
+            title: lang.invite_host_title(n),
             mode: ChatMode::InviteHost,
             phase: ChatPhase::WaitingPeer,
-            status_text: "Публикация onion-сервиса…".to_string(),
+            status_text: lang.tr(Key::StatusPublishingOnion).to_string(),
             key_mismatch: false,
             code: None,
             invite: None,
@@ -819,26 +821,25 @@ impl Backend {
     }
 
     async fn cmd_import_invite(&mut self, raw: String) {
-        if !self.vault_ready_or_notice("Импорт приглашения") {
+        let lang = self.lang();
+        let action = lang.tr(Key::ActionImportInvite);
+        if !self.vault_ready_or_notice(action) {
             return;
         }
-        let Some(net) = self.net_or_notice("Импорт приглашения") else {
+        let Some(net) = self.net_or_notice(action) else {
             return;
         };
         let invite = match parse_invite_for_net(&net, raw.trim()) {
             Ok(invite) => invite,
             Err(err) => {
-                self.notice(NoticeLevel::Error, format!("Неверное приглашение: {err}"));
+                self.notice(NoticeLevel::Error, lang.invalid_invite(&err.to_string()));
                 return;
             }
         };
         let identity = match Identity::generate() {
             Ok(id) => id,
             Err(err) => {
-                self.notice(
-                    NoticeLevel::Error,
-                    format!("Не удалось создать ключи чата: {err}"),
-                );
+                self.notice(NoticeLevel::Error, lang.chat_keys_error(&err.to_string()));
                 return;
             }
         };
@@ -851,10 +852,10 @@ impl Backend {
             + 1;
         let view = ChatView {
             id: chat_id.clone(),
-            title: format!("Чат по приглашению #{n}"),
+            title: lang.invite_guest_title(n),
             mode: ChatMode::InviteGuest,
             phase: ChatPhase::Connecting,
-            status_text: "Подключение по приглашению…".to_string(),
+            status_text: lang.tr(Key::StatusConnectingInvite).to_string(),
             key_mismatch: false,
             code: None,
             invite: None,
@@ -867,6 +868,7 @@ impl Backend {
     }
 
     fn cmd_confirm_sas(&mut self, chat_id: &str, accept: bool) {
+        let lang = self.config.lang;
         let Some(chat) = self.chats.iter_mut().find(|c| c.view.id == chat_id) else {
             return;
         };
@@ -876,10 +878,10 @@ impl Backend {
         let _ = chat.task_tx.send(ChatTaskCommand::ConfirmSas(accept));
         if accept {
             chat.view.phase = ChatPhase::Connecting;
-            chat.view.status_text = "Установка прямого P2P-соединения…".to_string();
+            chat.view.status_text = lang.tr(Key::StatusConnectingDirect).to_string();
         } else {
             chat.view.phase = ChatPhase::Closed;
-            chat.view.status_text = "Знакомство отменено".to_string();
+            chat.view.status_text = lang.tr(Key::StatusPairingCancelled).to_string();
         }
         self.emit_chats();
     }
@@ -896,22 +898,18 @@ impl Backend {
         ) else {
             return;
         };
+        let lang = self.lang();
         if let Some(err) = result.save_error {
-            self.notice(
-                NoticeLevel::Error,
-                format!(
-                    "Контакт удалён из текущей сессии, но не удалось сохранить удаление в хранилище: {err}"
-                ),
-            );
+            self.notice(NoticeLevel::Error, lang.reset_removed_save_error(&err));
         } else if result.removed_from_vault {
             self.notice(
                 NoticeLevel::Info,
-                "Сохранённый контакт удалён. Создайте новый код или приглашение и заново сверьте код безопасности.",
+                lang.tr(Key::NoticeResetRemovedSavedContact),
             );
         } else {
             self.notice(
                 NoticeLevel::Info,
-                "Чат удалён из текущей сессии. Создайте новый код или приглашение и заново сверьте код безопасности.",
+                lang.tr(Key::NoticeResetRemovedSessionChat),
             );
         }
         self.emit_chats();
@@ -922,17 +920,15 @@ impl Backend {
         if body.is_empty() {
             return;
         }
+        let lang = self.lang();
         if body.chars().count() > MAX_MESSAGE_CHARS {
-            self.notice(
-                NoticeLevel::Error,
-                format!("Сообщение длиннее {MAX_MESSAGE_CHARS} символов"),
-            );
+            self.notice(NoticeLevel::Error, lang.message_too_long(MAX_MESSAGE_CHARS));
             return;
         }
         if self.net.is_none() {
             self.notice(
                 NoticeLevel::Error,
-                "Отправка сообщения: Tor ещё не готов. Дождитесь подключения Tor.",
+                lang.tor_not_ready(lang.tr(Key::ActionSendMessage)),
             );
             return;
         }
@@ -944,7 +940,7 @@ impl Backend {
                 chat.view.phase,
                 ChatPhase::Connecting | ChatPhase::Online | ChatPhase::Offline
             ) {
-                self.notice(NoticeLevel::Info, "Чат ещё не готов к отправке сообщений");
+                self.notice(NoticeLevel::Info, lang.tr(Key::NoticeChatNotReadySend));
                 return;
             }
             let id = random_hex(8);
@@ -964,8 +960,9 @@ impl Backend {
         let chat_id = view.id.clone();
         let (task_tx, task_rx) = unbounded_channel();
         let tx = self.internal_tx.clone();
+        let lang = self.lang();
         let handle = tokio::spawn(async move {
-            run_chat_task(chat_id, identity, kind, task_rx, tx).await;
+            run_chat_task(lang, chat_id, identity, kind, task_rx, tx).await;
         });
         let abort = handle.abort_handle();
         self.task_handles.push(handle);
@@ -995,6 +992,7 @@ impl Backend {
                 self.spawn_pending_resumes();
             }
             InternalEvent::TorFailed(err) => {
+                let lang = self.lang();
                 self.tor_failed = Some(err.clone());
                 send_event(&self.proxy, BackendEvent::Tor(TorView::Failed(err.clone())));
                 if !self.pending_resume.is_empty() {
@@ -1004,7 +1002,7 @@ impl Backend {
                             self.chats.iter_mut().find(|c| c.view.id == pending.chat_id)
                         {
                             chat.view.phase = ChatPhase::Closed;
-                            chat.view.status_text = format!("Tor не запустился: {err}");
+                            chat.view.status_text = lang.tor_not_started(&err);
                         }
                     }
                     self.emit_chats();
@@ -1023,6 +1021,7 @@ impl Backend {
                             }
                             | ChatUpdate::KeyMismatch
                     );
+                let lang = self.lang();
                 let mut contact_update = None;
                 {
                     let Some(chat) = self.chats.iter_mut().find(|c| c.view.id == chat_id) else {
@@ -1046,8 +1045,7 @@ impl Backend {
                         }
                         ChatUpdate::KeyMismatch => {
                             chat.view.phase = ChatPhase::Offline;
-                            chat.view.status_text =
-                                "Ключ собеседника изменился — соединение отклонено".to_string();
+                            chat.view.status_text = lang.tr(Key::StatusKeyMismatch).to_string();
                             chat.view.key_mismatch = true;
                             for msg in &mut chat.view.messages {
                                 if msg.outgoing && msg.status != Some(DeliveryStatus::Delivered) {
@@ -1059,12 +1057,12 @@ impl Backend {
                             chat.view.sas = Some(sas);
                             chat.view.phase = ChatPhase::AwaitingSas;
                             chat.view.status_text =
-                                "Сверьте код безопасности с собеседником".to_string();
+                                lang.tr(Key::StatusVerifySafetyCode).to_string();
                         }
                         ChatUpdate::InviteReady { invite } => {
                             chat.view.invite = Some(invite);
                             chat.view.status_text =
-                                "Ожидание подключения по приглашению…".to_string();
+                                lang.tr(Key::StatusWaitingInviteConnection).to_string();
                         }
                         ChatUpdate::SafetyCode { code } => {
                             chat.view.safety_code = Some(code);
@@ -1161,6 +1159,7 @@ fn update(tx: &UnboundedSender<InternalEvent>, chat_id: &str, update: ChatUpdate
 }
 
 async fn run_chat_task(
+    lang: Lang,
     chat_id: String,
     identity: Identity,
     kind: ChatTaskKind,
@@ -1169,33 +1168,49 @@ async fn run_chat_task(
 ) {
     let result = match kind {
         ChatTaskKind::Code { code, relay, net } => {
-            run_code(&chat_id, identity, code, relay, net, cmd_rx, &tx).await
+            run_code(
+                ChatTaskMeta { id: &chat_id, lang },
+                identity,
+                code,
+                relay,
+                net,
+                cmd_rx,
+                &tx,
+            )
+            .await
         }
         ChatTaskKind::InviteHost { net } => {
-            run_invite_host(&chat_id, identity, net, cmd_rx, &tx).await
+            run_invite_host(lang, &chat_id, identity, net, cmd_rx, &tx).await
         }
         ChatTaskKind::InviteGuest { invite, net } => {
-            run_invite_guest(&chat_id, identity, invite, net, cmd_rx, &tx).await
+            run_invite_guest(lang, &chat_id, identity, invite, net, cmd_rx, &tx).await
         }
         ChatTaskKind::Saved { saved, net } => {
-            run_saved_chat(&chat_id, identity, saved, net, cmd_rx, &tx).await
+            run_saved_chat(lang, &chat_id, identity, saved, net, cmd_rx, &tx).await
         }
     };
     if let Err(err) = result {
-        tracing::warn!(chat_id = %chat_id, error = %format!("{err:#}"), "chat task failed");
+        let message = format!("{err:#}");
+        tracing::warn!(chat_id = %chat_id, error = %message, "chat task failed");
         update(
             &tx,
             &chat_id,
             ChatUpdate::Phase {
                 phase: ChatPhase::Closed,
-                status_text: format!("Ошибка: {err:#}"),
+                status_text: lang.chat_task_error(&message),
             },
         );
     }
 }
 
+#[derive(Clone, Copy)]
+struct ChatTaskMeta<'a> {
+    id: &'a str,
+    lang: Lang,
+}
+
 async fn run_code(
-    chat_id: &str,
+    meta: ChatTaskMeta<'_>,
     identity: Identity,
     code: PairingCode,
     relay: RelayTarget,
@@ -1203,15 +1218,16 @@ async fn run_code(
     mut cmd_rx: UnboundedReceiver<ChatTaskCommand>,
     tx: &UnboundedSender<InternalEvent>,
 ) -> Result<()> {
+    let ChatTaskMeta { id: chat_id, lang } = meta;
     let (listener, addr) = net.bind_listener().await?;
     let published = net.publish_onion(addr.port()).await?;
     let stream = net
         .connect(&relay.host, relay.port)
         .await
-        .with_context(|| format!("подключение к relay {}", relay.display()))?;
+        .with_context(|| lang.connect_relay_error(&relay.display()))?;
     let (relay_role, mut relay_conn) = client_join(stream, code.slot())
         .await
-        .context("вход в rendezvous-relay")?;
+        .context(lang.tr(Key::ErrJoinRelay))?;
     let role = match relay_role {
         RelayRole::A => Role::A,
         RelayRole::B => Role::B,
@@ -1221,7 +1237,7 @@ async fn run_code(
         chat_id,
         ChatUpdate::Phase {
             phase: ChatPhase::WaitingPeer,
-            status_text: "Собеседник найден, идёт PAKE…".to_string(),
+            status_text: lang.tr(Key::StatusPeerFoundPake).to_string(),
         },
     );
 
@@ -1232,21 +1248,21 @@ async fn run_code(
             relay_conn
                 .send_frame(&my_pake)
                 .await
-                .context("отправка PAKE")?;
+                .context(lang.tr(Key::ErrSendPake))?;
             relay_conn
                 .recv_frame()
                 .await
-                .context("ожидание PAKE собеседника")?
+                .context(lang.tr(Key::ErrWaitPeerPake))?
         }
         Role::B => {
             let msg = relay_conn
                 .recv_frame()
                 .await
-                .context("ожидание PAKE собеседника")?;
+                .context(lang.tr(Key::ErrWaitPeerPake))?;
             relay_conn
                 .send_frame(&my_pake)
                 .await
-                .context("отправка PAKE")?;
+                .context(lang.tr(Key::ErrSendPake))?;
             msg
         }
     };
@@ -1264,24 +1280,24 @@ async fn run_code(
             relay_conn
                 .send_frame(&sealed)
                 .await
-                .context("отправка hello")?;
+                .context(lang.tr(Key::ErrSendHello))?;
             let data = relay_conn
                 .recv_frame()
                 .await
-                .context("ожидание hello собеседника")?;
+                .context(lang.tr(Key::ErrWaitPeerHello))?;
             keys.open_hello(Role::B, &data)?
         }
         Role::B => {
             let data = relay_conn
                 .recv_frame()
                 .await
-                .context("ожидание hello собеседника")?;
+                .context(lang.tr(Key::ErrWaitPeerHello))?;
             let hello = keys.open_hello(Role::A, &data)?;
             let sealed = keys.seal_hello(Role::B, &own_hello)?;
             relay_conn
                 .send_frame(&sealed)
                 .await
-                .context("отправка hello")?;
+                .context(lang.tr(Key::ErrSendHello))?;
             hello
         }
     };
@@ -1313,7 +1329,7 @@ async fn run_code(
         chat_id,
         ChatUpdate::Phase {
             phase: ChatPhase::Connecting,
-            status_text: "Установка прямого P2P-соединения…".to_string(),
+            status_text: lang.tr(Key::StatusConnectingDirect).to_string(),
         },
     );
 
@@ -1356,6 +1372,7 @@ async fn run_code(
     };
     tracing::debug!(chat_id, ?role, "entering direct supervisor");
     run_direct(
+        lang,
         chat_id,
         DirectContext {
             identity,
@@ -1371,6 +1388,7 @@ async fn run_code(
 }
 
 async fn run_invite_host(
+    lang: Lang,
     chat_id: &str,
     identity: Identity,
     net: Net,
@@ -1414,6 +1432,7 @@ async fn run_invite_host(
         prologue,
     };
     run_direct(
+        lang,
         chat_id,
         DirectContext {
             identity,
@@ -1429,6 +1448,7 @@ async fn run_invite_host(
 }
 
 async fn run_invite_guest(
+    lang: Lang,
     chat_id: &str,
     identity: Identity,
     invite: Invite,
@@ -1453,6 +1473,7 @@ async fn run_invite_guest(
         prologue,
     };
     run_direct(
+        lang,
         chat_id,
         DirectContext {
             identity,
@@ -1468,6 +1489,7 @@ async fn run_invite_guest(
 }
 
 async fn run_saved_chat(
+    lang: Lang,
     chat_id: &str,
     identity: Identity,
     saved: SavedChat,
@@ -1480,7 +1502,7 @@ async fn run_saved_chat(
             let onion = saved
                 .local_onion
                 .as_ref()
-                .ok_or_else(|| anyhow!("сохранённый чат-слушатель без onion-сервиса"))?;
+                .ok_or_else(|| anyhow!("{}", lang.tr(Key::ErrSavedListenerNoOnion)))?;
             let bind_port = if net.is_local() {
                 Some(onion.advertised_port)
             } else {
@@ -1491,14 +1513,14 @@ async fn run_saved_chat(
                 .publish_onion_with_key(addr.port(), onion.private_key.as_deref())
                 .await?;
             if published.host != onion.host || published.advertised_port != onion.advertised_port {
-                bail!("не удалось восстановить прежний onion-адрес сохранённого чата");
+                bail!("{}", lang.tr(Key::ErrRestoreOnionAddress));
             }
             update(
                 tx,
                 chat_id,
                 ChatUpdate::Phase {
                     phase: ChatPhase::Offline,
-                    status_text: "Ожидание сохранённого контакта…".to_string(),
+                    status_text: lang.tr(Key::StatusSavedListenerWaiting).to_string(),
                 },
             );
             let mode = DirectMode::SavedListen {
@@ -1506,6 +1528,7 @@ async fn run_saved_chat(
                 prologue: saved.prologue,
             };
             run_direct(
+                lang,
                 chat_id,
                 DirectContext {
                     identity,
@@ -1521,14 +1544,14 @@ async fn run_saved_chat(
         }
         SavedRole::Dialer => {
             if saved.peer_host.is_empty() || saved.peer_port == 0 {
-                bail!("сохранённый чат-дозвонщик без адреса собеседника");
+                bail!("{}", lang.tr(Key::ErrSavedDialerNoAddress));
             }
             update(
                 tx,
                 chat_id,
                 ChatUpdate::Phase {
                     phase: ChatPhase::Offline,
-                    status_text: "Подключение к сохранённому контакту…".to_string(),
+                    status_text: lang.tr(Key::StatusSavedDialerConnecting).to_string(),
                 },
             );
             let mode = DirectMode::SavedDial {
@@ -1538,6 +1561,7 @@ async fn run_saved_chat(
                 prologue: saved.prologue,
             };
             run_direct(
+                lang,
                 chat_id,
                 DirectContext {
                     identity,
@@ -1789,6 +1813,7 @@ struct DirectContext {
 }
 
 async fn run_direct(
+    lang: Lang,
     chat_id: &str,
     context: DirectContext,
     mut cmd_rx: UnboundedReceiver<ChatTaskCommand>,
@@ -1831,11 +1856,11 @@ async fn run_direct(
     let mut key_mismatch_reported = false;
     let mut unacked: VecDeque<ChatMessage> = VecDeque::new();
     let mut first_connect = true;
-    let mut dial_interval = tokio::time::interval(DIRECT_RETRY_INTERVAL);
+    let mut dial_interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + DIRECT_INITIAL_DIAL_DELAY,
+        DIRECT_RETRY_INTERVAL,
+    );
     dial_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // Skip the immediate first tick; we want the first dial after a short delay
-    // so the listener side has time to subscribe to its onion service.
-    dial_interval.tick().await;
 
     loop {
         // ---- Offline / waiting for a connection --------------------------------
@@ -1952,9 +1977,9 @@ async fn run_direct(
             ChatUpdate::Phase {
                 phase: ChatPhase::Online,
                 status_text: if first_connect {
-                    "P2P-соединение установлено".to_string()
+                    lang.tr(Key::StatusDirectEstablished).to_string()
                 } else {
-                    "P2P-соединение восстановлено".to_string()
+                    lang.tr(Key::StatusDirectRestored).to_string()
                 },
             },
         );
@@ -1971,19 +1996,19 @@ async fn run_direct(
             let data = match serde_json::to_vec(msg) {
                 Ok(data) => data,
                 Err(err) => {
-                    write_failed = Some(format!("сериализация: {err}"));
+                    write_failed = Some(lang.serialization_error(err));
                     break;
                 }
             };
             let sealed = match channel.seal(&data) {
                 Ok(sealed) => sealed,
                 Err(err) => {
-                    write_failed = Some(format!("шифрование: {err}"));
+                    write_failed = Some(lang.encryption_error(err));
                     break;
                 }
             };
             if let Err(err) = write_frame(&mut write_half, &sealed).await {
-                write_failed = Some(format!("отправка: {err}"));
+                write_failed = Some(lang.send_error(err));
                 break;
             }
             sent_ids.push(id);
@@ -2002,14 +2027,14 @@ async fn run_direct(
                             let msg = ChatMessage::Text { id: id.clone(), body };
                             let data = match serde_json::to_vec(&msg) {
                                 Ok(data) => data,
-                                Err(err) => { disconnect = Some(format!("сериализация: {err}")); continue; }
+                                Err(err) => { disconnect = Some(lang.serialization_error(err)); continue; }
                             };
                             let sealed = match channel.seal(&data) {
                                 Ok(sealed) => sealed,
-                                Err(err) => { disconnect = Some(format!("шифрование: {err}")); continue; }
+                                Err(err) => { disconnect = Some(lang.encryption_error(err)); continue; }
                             };
                             if let Err(err) = write_frame(&mut write_half, &sealed).await {
-                                disconnect = Some(format!("отправка: {err}"));
+                                disconnect = Some(lang.send_error(err));
                                 // Keep the message so it is retried after reconnecting.
                                 unacked.push_back(msg);
                                 continue;
@@ -2029,11 +2054,11 @@ async fn run_direct(
                         Some(Ok(sealed)) => {
                             let plain = match channel.open(&sealed) {
                                 Ok(plain) => plain,
-                                Err(err) => { disconnect = Some(format!("расшифровка: {err}")); continue; }
+                                Err(err) => { disconnect = Some(lang.decryption_error(err)); continue; }
                             };
                             let msg: ChatMessage = match serde_json::from_slice(&plain) {
                                 Ok(msg) => msg,
-                                Err(err) => { disconnect = Some(format!("формат сообщения: {err}")); continue; }
+                                Err(err) => { disconnect = Some(lang.message_format_error(err)); continue; }
                             };
                             match msg {
                                 ChatMessage::Text { id, body } => {
@@ -2044,7 +2069,7 @@ async fn run_direct(
                                         && write_frame(&mut write_half, &sealed).await.is_err()
                                     {
                                         disconnect = Some(
-                                            "не удалось отправить подтверждение".to_string(),
+                                            lang.tr(Key::ErrAckSendFailed).to_string(),
                                         );
                                     }
                                 }
@@ -2063,20 +2088,20 @@ async fn run_direct(
                             }
                         }
                         Some(Err(err)) => disconnect = Some(err),
-                        None => disconnect = Some("соединение закрыто собеседником".to_string()),
+                        None => disconnect = Some(lang.tr(Key::ErrPeerClosedConnection).to_string()),
                     }
                 }
             }
         }
         reader.abort();
-        let reason = disconnect.unwrap_or_else(|| "соединение потеряно".to_string());
+        let reason = disconnect.unwrap_or_else(|| lang.tr(Key::ErrConnectionLost).to_string());
         tracing::debug!(chat_id, reason = %reason, "direct connection closed; retrying");
         update(
             tx,
             chat_id,
             ChatUpdate::Phase {
                 phase: ChatPhase::Offline,
-                status_text: format!("Соединение потеряно ({reason}). Повторное подключение…"),
+                status_text: lang.connection_lost_status(&reason),
             },
         );
     }
@@ -2200,6 +2225,7 @@ mod tests {
         let (cmd_tx_a, cmd_rx_a) = unbounded_channel();
         let (cmd_tx_b, cmd_rx_b) = unbounded_channel();
         let task_a = tokio::spawn(run_chat_task(
+            Lang::Russian,
             "saved-a".into(),
             id_a,
             ChatTaskKind::Saved {
@@ -2211,6 +2237,7 @@ mod tests {
         ));
         tokio::time::sleep(Duration::from_millis(100)).await;
         let task_b = tokio::spawn(run_chat_task(
+            Lang::Russian,
             "saved-b".into(),
             id_b,
             ChatTaskKind::Saved {
@@ -2380,6 +2407,7 @@ mod tests {
         let (tx, mut rx) = unbounded_channel();
         let (cmd_tx, cmd_rx) = unbounded_channel();
         let task = tokio::spawn(run_chat_task(
+            Lang::Russian,
             "saved-mismatch".into(),
             id_a.clone(),
             ChatTaskKind::Saved {
@@ -2420,7 +2448,7 @@ mod tests {
             .expect("chat task panicked");
         assert!(state.remove_chat("saved-mismatch"));
         assert!(state.chats.is_empty());
-        state.validate().unwrap();
+        state.validate(Lang::Russian).unwrap();
     }
 
     #[tokio::test]
@@ -2452,7 +2480,7 @@ mod tests {
         // A chat without an active mismatch must not be reset.
         let (task_tx, _task_rx) = unbounded_channel();
         let mut chats = vec![ChatRecord {
-            view: saved.to_view(),
+            view: saved.to_view(Lang::Russian),
             task_tx,
             seen_messages: HashSet::new(),
             task_abort: None,
@@ -2476,7 +2504,7 @@ mod tests {
         let vault = gt_store::create(&path, "test-passphrase", &state).unwrap();
         let mut vault_rt = VaultRuntime::Unlocked { vault, state };
 
-        let mut view = saved.to_view();
+        let mut view = saved.to_view(Lang::Russian);
         view.key_mismatch = true;
         let (task_tx, _task_rx) = unbounded_channel();
         let handle = tokio::spawn(async {
@@ -2533,5 +2561,270 @@ mod tests {
         assert!(token_matches("abc", "abc"));
         assert!(!token_matches("abc", "abd"));
         assert!(!token_matches("abc", "ab"));
+    }
+
+    fn saved_pair(
+        id_a: Identity,
+        id_b: Identity,
+        port: u16,
+        prologue: [u8; 32],
+    ) -> (SavedChat, SavedChat) {
+        let saved_a = SavedChat {
+            id: "saved-a".into(),
+            title: "A".into(),
+            mode: ChatMode::InviteHost,
+            role: SavedRole::Listener,
+            identity_private: id_a.private_bytes(),
+            peer_identity: id_b.public_bytes(),
+            peer_host: String::new(),
+            peer_port: 0,
+            prologue,
+            local_onion: Some(SavedOnion {
+                host: "127.0.0.1".into(),
+                advertised_port: port,
+                private_key: None,
+            }),
+            messages: Vec::new(),
+        };
+        let saved_b = SavedChat {
+            id: "saved-b".into(),
+            title: "B".into(),
+            mode: ChatMode::InviteGuest,
+            role: SavedRole::Dialer,
+            identity_private: id_b.private_bytes(),
+            peer_identity: id_a.public_bytes(),
+            peer_host: "127.0.0.1".into(),
+            peer_port: port,
+            prologue,
+            local_onion: None,
+            messages: Vec::new(),
+        };
+        (saved_a, saved_b)
+    }
+
+    #[tokio::test]
+    async fn outbox_queues_while_peer_is_offline_and_flushes_on_connect() {
+        let id_a = Identity::generate().unwrap();
+        let id_b = Identity::generate().unwrap();
+        let prologue = [21u8; 32];
+        let port = free_loopback_port();
+        let (saved_a, saved_b) = saved_pair(id_a.clone(), id_b.clone(), port, prologue);
+
+        let (tx_a, mut rx_a) = unbounded_channel();
+        let (tx_b, mut rx_b) = unbounded_channel();
+        let (cmd_tx_b, cmd_rx_b) = unbounded_channel();
+        let task_b = tokio::spawn(run_chat_task(
+            Lang::Russian,
+            "saved-b".into(),
+            id_b.clone(),
+            ChatTaskKind::Saved {
+                saved: saved_b,
+                net: Net::Local,
+            },
+            cmd_rx_b,
+            tx_b,
+        ));
+
+        // No listener exists yet: B is offline and queues outgoing messages.
+        wait_chat_update(&mut rx_b, |u| {
+            matches!(
+                u,
+                ChatUpdate::Phase {
+                    phase: ChatPhase::Offline,
+                    ..
+                }
+            )
+        })
+        .await;
+        cmd_tx_b
+            .send(ChatTaskCommand::SendText {
+                id: "m1".into(),
+                body: "first".into(),
+            })
+            .unwrap();
+        cmd_tx_b
+            .send(ChatTaskCommand::SendText {
+                id: "m2".into(),
+                body: "second".into(),
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Start the saved listener; B connects and flushes both queued texts.
+        let (cmd_tx_a, cmd_rx_a) = unbounded_channel();
+        let task_a = tokio::spawn(run_chat_task(
+            Lang::Russian,
+            "saved-a".into(),
+            id_a,
+            ChatTaskKind::Saved {
+                saved: saved_a,
+                net: Net::Local,
+            },
+            cmd_rx_a,
+            tx_a,
+        ));
+
+        let first = wait_chat_update(&mut rx_a, |u| matches!(u, ChatUpdate::PeerText { .. })).await;
+        match first {
+            ChatUpdate::PeerText { id, body } => {
+                assert_eq!(id, "m1");
+                assert_eq!(body, "first");
+            }
+            _ => unreachable!(),
+        }
+        let second =
+            wait_chat_update(&mut rx_a, |u| matches!(u, ChatUpdate::PeerText { .. })).await;
+        match second {
+            ChatUpdate::PeerText { id, body } => {
+                assert_eq!(id, "m2");
+                assert_eq!(body, "second");
+            }
+            _ => unreachable!(),
+        }
+        wait_chat_update(
+            &mut rx_b,
+            |u| matches!(u, ChatUpdate::Acked { id } if id == "m1"),
+        )
+        .await;
+        wait_chat_update(
+            &mut rx_b,
+            |u| matches!(u, ChatUpdate::Acked { id } if id == "m2"),
+        )
+        .await;
+
+        drop(cmd_tx_b);
+        drop(cmd_tx_a);
+        task_b.abort();
+        task_a.abort();
+    }
+
+    #[tokio::test]
+    async fn outbox_reconnects_and_retransmits_after_connection_loss() {
+        let id_a = Identity::generate().unwrap();
+        let id_b = Identity::generate().unwrap();
+        let prologue = [22u8; 32];
+        let port = free_loopback_port();
+        let (saved_a, saved_b) = saved_pair(id_a.clone(), id_b.clone(), port, prologue);
+
+        let (tx_a, mut rx_a) = unbounded_channel();
+        let (tx_b, mut rx_b) = unbounded_channel();
+        let (cmd_tx_a, cmd_rx_a) = unbounded_channel();
+        let task_a = tokio::spawn(run_chat_task(
+            Lang::Russian,
+            "saved-a".into(),
+            id_a.clone(),
+            ChatTaskKind::Saved {
+                saved: saved_a.clone(),
+                net: Net::Local,
+            },
+            cmd_rx_a,
+            tx_a.clone(),
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (cmd_tx_b, cmd_rx_b) = unbounded_channel();
+        let task_b = tokio::spawn(run_chat_task(
+            Lang::Russian,
+            "saved-b".into(),
+            id_b.clone(),
+            ChatTaskKind::Saved {
+                saved: saved_b,
+                net: Net::Local,
+            },
+            cmd_rx_b,
+            tx_b,
+        ));
+        wait_chat_update(&mut rx_a, |u| {
+            matches!(
+                u,
+                ChatUpdate::Phase {
+                    phase: ChatPhase::Online,
+                    ..
+                }
+            )
+        })
+        .await;
+        wait_chat_update(&mut rx_b, |u| {
+            matches!(
+                u,
+                ChatUpdate::Phase {
+                    phase: ChatPhase::Online,
+                    ..
+                }
+            )
+        })
+        .await;
+
+        // First message is delivered normally.
+        cmd_tx_b
+            .send(ChatTaskCommand::SendText {
+                id: "m1".into(),
+                body: "before".into(),
+            })
+            .unwrap();
+        wait_chat_update(&mut rx_a, |u| matches!(u, ChatUpdate::PeerText { .. })).await;
+        wait_chat_update(
+            &mut rx_b,
+            |u| matches!(u, ChatUpdate::Acked { id } if id == "m1"),
+        )
+        .await;
+
+        // Stop the listener task cleanly (its connection closes) and wait for
+        // B to notice the lost connection.
+        drop(cmd_tx_a);
+        timeout(Duration::from_secs(2), task_a)
+            .await
+            .expect("listener task did not stop")
+            .expect("listener task panicked");
+        wait_chat_update(&mut rx_b, |u| {
+            matches!(
+                u,
+                ChatUpdate::Phase {
+                    phase: ChatPhase::Offline,
+                    ..
+                }
+            )
+        })
+        .await;
+
+        // Queue a message while offline, then bring the listener back.
+        cmd_tx_b
+            .send(ChatTaskCommand::SendText {
+                id: "m2".into(),
+                body: "while offline".into(),
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (cmd_tx_a2, cmd_rx_a2) = unbounded_channel();
+        let task_a2 = tokio::spawn(run_chat_task(
+            Lang::Russian,
+            "saved-a".into(),
+            id_a,
+            ChatTaskKind::Saved {
+                saved: saved_a,
+                net: Net::Local,
+            },
+            cmd_rx_a2,
+            tx_a,
+        ));
+
+        let retried =
+            wait_chat_update(&mut rx_a, |u| matches!(u, ChatUpdate::PeerText { .. })).await;
+        match retried {
+            ChatUpdate::PeerText { id, body } => {
+                assert_eq!(id, "m2");
+                assert_eq!(body, "while offline");
+            }
+            _ => unreachable!(),
+        }
+        wait_chat_update(
+            &mut rx_b,
+            |u| matches!(u, ChatUpdate::Acked { id } if id == "m2"),
+        )
+        .await;
+
+        drop(cmd_tx_b);
+        drop(cmd_tx_a2);
+        task_b.abort();
+        task_a2.abort();
     }
 }

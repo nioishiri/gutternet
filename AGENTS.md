@@ -9,13 +9,15 @@ when your task needs them. Do not read every document in `docs/` up front.
 - **Status:** pre-alpha, **unaudited**. Never describe it as secure, anonymous by
   default, production-ready, or audited. The encrypted vault is wired into `gt-app`
   for verified contacts, pins, keys and optional history; a single best-effort
-  public onion relay is baked in as `DEFAULT_RELAY`, but release packaging,
-  passphrase rekey and localization are still missing.
+  public onion relay is baked in as `DEFAULT_RELAY`; the UI is Russian by default
+  with English via `--lang en` / `GUTTERNET_LANG=en`. Release packaging and
+  passphrase rekey are still missing.
 - **Stack:** Rust (edition 2024, MSRV 1.88), official OpenTUI 0.9.19 Rust crates
   (native Zig renderer, no JavaScript), isolated C Tor 0.4.9.x child process,
   SPAKE2, Noise XX, XChaCha20-Poly1305, Argon2id.
 - **License:** AGPL-3.0-or-later. **Repo:** https://github.com/nioishiri/gutternet
-- **Platform priority:** Linux x86_64. UI strings are Russian; technical docs are English.
+- **Platform priority:** Linux x86_64. UI strings are Russian by default and also
+  English (`--lang en` / `GUTTERNET_LANG=en`); technical docs are English.
 
 ## Quick commands
 
@@ -26,7 +28,7 @@ The OpenTUI native archive is gitignored and lives in `vendor/opentui-native/`.
 bash scripts/fetch-opentui.sh          # once: pinned OpenTUI 0.9.19 native lib (add --force to refetch)
 cargo check --workspace
 cargo build -p gt-app -p gt-relay
-cargo test --workspace --all-targets   # ~15-20s; gt-store Argon2 tests are the slow part
+cargo test --workspace --all-targets   # ~25-30s; Argon2 vault tests in gt-store/gt-app are the slow part
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```
@@ -73,8 +75,9 @@ crates/
     encrypt_bytes/decrypt_bytes, save_encrypted/load_encrypted, save_json_atomic/load_json,
     create/unlock/Vault::{path,save} (Argon2id once, cached key + fresh nonce per save)
   gt-app/     binary `gutternet`: OpenTUI frontend + async backend + vault integration
-    main.rs      CLI (--relay, --local, --tor-bin, --data-dir, --bootstrap-timeout-secs, --ephemeral, --history)
-    ui.rs        OpenTUI widgets, panels, key handling, vault setup/unlock prompts, key-mismatch reset/confirmation panels, ChatView rendering
+    main.rs      CLI (--relay, --local, --tor-bin, --data-dir, --bootstrap-timeout-secs, --ephemeral, --history, --lang)
+    i18n.rs      Russian/English string catalog, dynamic status/notice formatters
+    ui.rs        OpenTUI widgets, panels, key handling, vault setup/unlock prompts, key-mismatch reset/confirmation panels, Ctrl+C clipboard copy, ChatView rendering
     backend.rs   actor: Tor startup, vault lifecycle, restore/reconnect, per-chat tasks, key-mismatch reset, direct supervisor
     storage.rs   versioned AppState/SavedChat JSON payload, validation, restore views, ContactInfo
     net.rs       Net::{Tor,Local}, RelayTarget parsing, BoxStream transport abstraction
@@ -91,7 +94,7 @@ scripts/      fetch-opentui.sh
 | Task | Read first | Skip unless relevant |
 |---|---|---|
 | Protocol / crypto / pairing | `docs/PROTOCOL.md`, `crates/gt-core/src/{pairing,noise}.rs` | THREAT_MODEL, ADRs, README.ru |
-| UI panels, keys, layout | `crates/gt-app/src/ui.rs`, `model.rs` | gt-tor internals, deploy |
+| UI panels, keys, layout, strings | `crates/gt-app/src/ui.rs`, `i18n.rs`, `model.rs` | gt-tor internals, deploy |
 | Chat lifecycle, reconnect, outbox | `crates/gt-app/src/backend.rs` (`run_code`, `run_invite_*`, `run_direct`, restore), `storage.rs`, `net.rs`, `model.rs` | THREAT_MODEL, ADRs |
 | Relay server/client | `docs/PROTOCOL.md` §2, `crates/gt-relay/src/lib.rs`, `tests/relay.rs` | gt-app UI |
 | Tor process, onion services | `crates/gt-tor/src/tor.rs`, `control.rs`, `socks.rs`, `onion.rs`; ADR 0002 | gt-app UI |
@@ -119,8 +122,8 @@ instead of reading them whole. For large files, `rg` for the symbol first.
   Invite prologue: `invite_prologue(token) = SHA256("gutternet-invite-v1" || SHA256(token))`.
 - Noise: `Noise_XX_25519_ChaChaPoly_BLAKE2s`; `dial_noise` = initiator (role B),
   `accept_noise` = responder (role A); verify pinned remote static key.
-- **Roles:** in code mode A only accepts, B only dials A (~5s retry, 25s handshake timeout).
-  Do not add simultaneous A→B dialing without updating protocol/tests.
+- **Roles:** in code mode A only accepts, B only dials A (first dial ~0.3s, then ~5s retry,
+  25s handshake timeout). Do not add simultaneous A→B dialing without updating protocol/tests.
 - Invite: dialer sends `AUTH <token>\n`, listener replies `OK\n`; listener pins first
   key that completes handshake; token is reused for reconnects while the chat is open.
 - Vault: `<data-dir>/vault.json.enc`, `GTVAULT1` format unchanged; `gt_store::create`/`unlock`
@@ -134,6 +137,12 @@ instead of reading them whole. For large files, `rg` for the symbol first.
   changed peer key.
 - `PeerHello` allows a non-`.onion` host (needed for `--local` 127.0.0.1); `Invite`
   validates a strict 56-char v3 `.onion` + port + token.
+- **UI strings / localization:** all user-facing strings in `gt-app` (labels, statuses,
+  notices) live in `i18n.rs` (keys or `Lang` formatters); lower-crate error details stay
+  technical English. Russian is the default; English via `--lang en` / `GUTTERNET_LANG=en`.
+  Keep both catalogs in sync; English output must contain no Cyrillic (covered by tests).
+  Ctrl+C on code/invite/SAS/safety-code panels copies the displayed secret via
+  `App::copy_to_clipboard`; Ctrl+Q always quits. Never show vault passphrases in plain text.
 - Relay: only pairs by 6-digit slot and forwards opaque frames; no payload parsing,
   no logs of slot/payload, no persistence, messages never go through relay, no relay fallback.
 - `gt-app` is a binary crate with private modules; shared protocol types live in `gt-core`.
@@ -155,26 +164,31 @@ instead of reading them whole. For large files, `rg` for the symbol first.
   in `<data-dir>/vault.json.enc`; `--ephemeral` keeps everything in memory. A changed
   peer key is rejected and can only be cleared via the explicit two-step reset UI
   (deletes the saved contact/pin/keys/onion descriptor/history, then requires fresh
-  pairing and SAS/safety-code check). Still missing: passphrase rekey/change and
-  localization.
+  pairing and SAS/safety-code check). Still missing: passphrase rekey/change.
+- UI is localized: Russian (default) and English (`--lang` / `GUTTERNET_LANG`).
+  The vault setup panel is laid out to fit 80x24; Ctrl+C copies the shown pairing
+  code, invite URI, SAS or invite safety code (Ctrl+Q quits). UX around the invite
+  safety code is still basic.
 - Pairing codes, invite tokens, unfinished sessions and the in-memory outbox are never
   persisted; restored chats do not retransmit the outbox.
 - Default public onion relay is deployed and baked in (`DEFAULT_RELAY`); it is a
   single in-memory instance with no HA or uptime guarantee. Code-word mode still
   works in `--local` only with a loopback relay.
 - No bundled/self-contained Tor runtime or release packaging yet; system `tor` is required.
-- Tor network egress in the current dev sandbox stalls at 10% bootstrap, so live
-  onion-to-onion E2E has not been verified there. `gt-tor` control operations were
-  verified against a live tor process; local `--local` E2E (including restart reconnect
-  with history) was exercised manually.
+- Tor network egress in the current dev sandbox stalls at 10% bootstrap. A manual
+  two-machine real-Tor E2E run (Snowflake bridges, baked-in default relay) is recorded
+  in GitHub issue #3; it is not automated in CI. Local `--local` E2E (code and invite
+  flows, vault creation/unlock, history, restart reconnect, outbox/reconnect) is now
+  covered by automated tests.
 - No offline store-and-forward, files, groups, multi-device, PQ, Tor client auth, or bridges UI.
-- No automated UI tests or real Tor E2E in CI; `gt-app` has 16 unit tests (relay
-  parsing, storage, validation, chat removal, local saved-contact reconnect/changed-key
-  rejection, key-mismatch reset guard/task abort/vault removal) and `gt-store` has 20.
-  CI runs fmt, clippy and the default test suite on GitHub Actions.
-- GitHub tasks: #2 vault wiring is implemented in tree; #1 public relay + `DEFAULT_RELAY`
-  is deployed and baked in tree; still open: #3 real Tor E2E and bridges, #4 out-of-box
-  packaging, #5 offline mailbox + ratchet, #6 tests/l10n/UX.
+- Real Tor E2E is not automated in CI; `gt-app` has 36 tests (parsing/storage/reset,
+  local outbox/reconnect, OpenTUI `TestApp` render and 80x24 layout tests, clipboard
+  copy helpers including a headless write, English-render no-Cyrillic checks, and full
+  local UI+backend code-word and invite flows with vault/history/restart reconnect) and
+  `gt-store` has 20. CI runs fmt, clippy and the default test suite on GitHub Actions.
+- GitHub tasks: #1 relay + `DEFAULT_RELAY`, #2 vault wiring, and #6 automated tests,
+  localization and UX are implemented in tree; still open: #3 real Tor E2E automation
+  and bridges, #4 out-of-box packaging, #5 offline mailbox + ratchet.
 
 ## Change checklist
 
@@ -183,7 +197,8 @@ instead of reading them whole. For large files, `rg` for the symbol first.
    and `cargo test --workspace --all-targets`. For UI/backend changes, exercise both
    `--local` flows (code word and invite) before reporting done.
 3. Update `docs/PROTOCOL.md` (and `THREAT_MODEL.md`/README if claims changed) when
-   behavior or limits change.
+   behavior or limits change. Keep Russian and English strings in sync in `i18n.rs`;
+   update README.md and README.ru.md together for user-facing CLI/UX changes.
 4. Do not commit or push unless the user asks. Do not edit `LICENSE` or weaken disclaimers.
 5. Environment quirk: `tor` control wants `AUTHENTICATE <HEX>` without quotes and
    `Log notice file <path>` without quotes; OpenTUI native archive must match crate version.

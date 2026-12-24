@@ -1,6 +1,7 @@
 //! GutterNet terminal client.
 
 mod backend;
+mod i18n;
 mod model;
 mod net;
 mod storage;
@@ -13,6 +14,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 
 use backend::{BackendConfig, DEFAULT_RELAY};
+use i18n::Lang;
 use net::RelayTarget;
 
 /// GutterNet — anonymous P2P messenger over Tor.
@@ -51,6 +53,10 @@ struct Args {
     /// Seconds to wait for Tor bootstrap before showing an error.
     #[arg(long, default_value_t = 180)]
     bootstrap_timeout_secs: u64,
+
+    /// UI language: ru (default) or en. Also reads GUTTERNET_LANG.
+    #[arg(long, value_name = "LANG")]
+    lang: Option<String>,
 }
 
 fn default_data_dir() -> PathBuf {
@@ -65,6 +71,14 @@ fn default_data_dir() -> PathBuf {
 
 fn fallback_relay(local: bool) -> Option<&'static str> {
     if local { None } else { DEFAULT_RELAY }
+}
+
+fn resolve_lang(cli: Option<String>, env: Option<String>) -> Result<Lang> {
+    match cli.or_else(|| env.filter(|raw| !raw.trim().is_empty())) {
+        Some(raw) => Lang::parse(&raw)
+            .ok_or_else(|| anyhow::anyhow!("unsupported --lang value: {raw} (expected ru or en)")),
+        None => Ok(Lang::default()),
+    }
 }
 
 fn main() -> Result<()> {
@@ -85,6 +99,8 @@ fn main() -> Result<()> {
         ),
         None => None,
     };
+
+    let lang = resolve_lang(args.lang.clone(), std::env::var("GUTTERNET_LANG").ok())?;
 
     if args.local
         && let Some(relay) = &relay
@@ -109,6 +125,7 @@ fn main() -> Result<()> {
         bootstrap_timeout: Duration::from_secs(args.bootstrap_timeout_secs),
         ephemeral: args.ephemeral,
         history: args.history,
+        lang,
     };
 
     ui::run_ui(config).map_err(|err| anyhow::anyhow!("OpenTUI error: {err}"))
@@ -122,5 +139,23 @@ mod tests {
     fn local_mode_ignores_default_relay() {
         assert_eq!(fallback_relay(true), None);
         assert_eq!(fallback_relay(false), DEFAULT_RELAY);
+    }
+
+    #[test]
+    fn language_resolution_prefers_cli_then_env_then_russian() {
+        assert_eq!(resolve_lang(None, None).unwrap(), Lang::Russian);
+        assert_eq!(
+            resolve_lang(None, Some("  ".into())).unwrap(),
+            Lang::Russian
+        );
+        assert_eq!(
+            resolve_lang(None, Some("en_US.UTF-8".into())).unwrap(),
+            Lang::English
+        );
+        assert_eq!(
+            resolve_lang(Some("ru".into()), Some("en".into())).unwrap(),
+            Lang::Russian
+        );
+        assert!(resolve_lang(Some("de".into()), None).is_err());
     }
 }

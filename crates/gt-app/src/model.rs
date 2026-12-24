@@ -5,6 +5,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
+use crate::i18n::Lang;
+
 /// A vault passphrase that redacts itself in `Debug` output and zeroizes its
 /// buffer on drop.
 #[derive(Clone)]
@@ -128,15 +130,8 @@ pub enum ChatPhase {
 }
 
 impl ChatPhase {
-    pub fn label(self) -> &'static str {
-        match self {
-            ChatPhase::WaitingPeer => "ожидание",
-            ChatPhase::AwaitingSas => "сверка кода",
-            ChatPhase::Connecting => "подключение",
-            ChatPhase::Online => "P2P онлайн",
-            ChatPhase::Offline => "не в сети",
-            ChatPhase::Closed => "закрыт",
-        }
+    pub fn label(self, lang: Lang) -> &'static str {
+        lang.phase_label(self)
     }
 }
 

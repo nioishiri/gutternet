@@ -12,6 +12,7 @@ use gt_core::Identity;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
+use crate::i18n::{Key, Lang};
 use crate::model::{ChatMode, ChatPhase, ChatView, DeliveryStatus, MessageView};
 
 /// Name of the encrypted vault file under `--data-dir`.
@@ -59,34 +60,33 @@ impl AppState {
     }
 
     /// Validate structural invariants before using the state after unlock.
-    pub fn validate(&self) -> Result<()> {
+    pub fn validate(&self, lang: Lang) -> Result<()> {
         if self.version != APP_STATE_VERSION {
             bail!(
-                "неподдерживаемая версия состояния хранилища: {} (ожидается {})",
-                self.version,
-                APP_STATE_VERSION
+                "{}",
+                lang.unsupported_state_version(self.version, APP_STATE_VERSION)
             );
         }
         let mut ids = HashSet::new();
         for chat in &self.chats {
             if chat.id.is_empty() {
-                bail!("сохранённый чат без идентификатора");
+                bail!("{}", lang.tr(Key::StorageErrMissingId));
             }
             if !ids.insert(chat.id.as_str()) {
-                bail!("дублирующийся идентификатор сохранённого чата");
+                bail!("{}", lang.tr(Key::StorageErrDuplicateId));
             }
             match chat.role {
                 SavedRole::Listener => {
                     let Some(onion) = &chat.local_onion else {
-                        bail!("сохранённый чат-слушатель без onion-сервиса");
+                        bail!("{}", lang.tr(Key::StorageErrListenerNoOnion));
                     };
                     if onion.host.is_empty() || onion.advertised_port == 0 {
-                        bail!("сохранённый onion-сервис неполный");
+                        bail!("{}", lang.tr(Key::StorageErrOnionIncomplete));
                     }
                 }
                 SavedRole::Dialer => {
                     if chat.peer_host.is_empty() || chat.peer_port == 0 {
-                        bail!("сохранённый чат-дозвонщик без адреса собеседника");
+                        bail!("{}", lang.tr(Key::StorageErrDialerNoAddress));
                     }
                 }
             }
@@ -272,16 +272,16 @@ impl ContactInfo {
 
 impl SavedChat {
     /// Rebuild the local Noise identity from the encrypted vault state.
-    pub fn identity(&self) -> Result<Identity> {
+    pub fn identity(&self, lang: Lang) -> Result<Identity> {
         Identity::from_private_bytes(self.identity_private)
-            .map_err(|err| anyhow::anyhow!("не удалось восстановить ключ чата: {err}"))
+            .map_err(|err| anyhow::anyhow!("{}", lang.restore_chat_key_error(err)))
     }
 
     /// Rebuild the UI snapshot for a restored chat (without pairing secrets).
-    pub fn to_view(&self) -> ChatView {
+    pub fn to_view(&self, lang: Lang) -> ChatView {
         let status_text = match self.role {
-            SavedRole::Listener => "Ожидание сохранённого контакта…".to_string(),
-            SavedRole::Dialer => "Подключение к сохранённому контакту…".to_string(),
+            SavedRole::Listener => lang.tr(Key::StatusSavedListenerWaiting).to_string(),
+            SavedRole::Dialer => lang.tr(Key::StatusSavedDialerConnecting).to_string(),
         };
         ChatView {
             id: self.id.clone(),
@@ -358,7 +358,7 @@ mod tests {
             version: APP_STATE_VERSION,
             chats: vec![sample_saved(SavedRole::Listener)],
         };
-        state.validate().unwrap();
+        state.validate(Lang::Russian).unwrap();
         let json = serde_json::to_string(&state).unwrap();
         let parsed: AppState = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, state);
@@ -377,7 +377,7 @@ mod tests {
         assert_eq!(state.chats.len(), 1);
         assert!(state.remove_chat("chat-1"));
         assert!(state.chats.is_empty());
-        state.validate().unwrap();
+        state.validate(Lang::Russian).unwrap();
         assert!(!state.remove_chat("chat-1"));
     }
 
@@ -386,28 +386,28 @@ mod tests {
         let mut state = AppState::new();
         state.chats.push(sample_saved(SavedRole::Dialer));
         state.chats.push(sample_saved(SavedRole::Dialer));
-        assert!(state.validate().is_err());
+        assert!(state.validate(Lang::Russian).is_err());
 
         let bad_version = AppState {
             version: 99,
             chats: Vec::new(),
         };
-        assert!(bad_version.validate().is_err());
+        assert!(bad_version.validate(Lang::Russian).is_err());
 
         let mut missing_address = AppState {
             version: APP_STATE_VERSION,
             chats: vec![sample_saved(SavedRole::Dialer)],
         };
         missing_address.chats[0].peer_host.clear();
-        assert!(missing_address.validate().is_err());
+        assert!(missing_address.validate(Lang::Russian).is_err());
     }
 
     #[test]
     fn saved_chat_restores_view_and_identity() {
         let saved = sample_saved(SavedRole::Dialer);
-        let identity = saved.identity().unwrap();
+        let identity = saved.identity(Lang::Russian).unwrap();
         assert_eq!(identity.private_bytes(), saved.identity_private);
-        let view = saved.to_view();
+        let view = saved.to_view(Lang::Russian);
         assert_eq!(view.id, saved.id);
         assert_eq!(view.mode, ChatMode::InviteGuest);
         assert_eq!(view.phase, ChatPhase::Offline);

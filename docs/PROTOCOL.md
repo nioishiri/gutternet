@@ -96,7 +96,7 @@ After rendezvous (or invite import), both peers run an onion service for the cha
 
 ### Who dials whom
 
-- In code-word mode both peers publish a v3 onion service and bind a loopback listener. Role A only accepts inbound connections; role B only dials A's onion service, retrying every ~5 seconds (handshake timeout 25 seconds). There is no simultaneous-dial race and no A→B dial in v1. Role B's onion service is not dialed in v1; it is published for protocol symmetry and future fallback.
+- In code-word mode both peers publish a v3 onion service and bind a loopback listener. Role A only accepts inbound connections; role B only dials A's onion service: the first attempt starts after a short delay (~0.3 seconds) so the listener can start accepting, and later attempts retry every ~5 seconds (handshake timeout 25 seconds). There is no simultaneous-dial race and no A→B dial in v1. Role B's onion service is not dialed in v1; it is published for protocol symmetry and future fallback.
 - Both sides validate that the remote static key equals the pinned peer identity inside the Noise handshake. A mismatch aborts.
 - On disconnect, role A keeps accepting and role B keeps retrying; unacknowledged messages are resent after reconnect.
 
@@ -104,7 +104,7 @@ After rendezvous (or invite import), both peers run an onion service for the cha
 
 After the first successful Noise XX handshake and pin check in either code-word or invite mode, the app persists the verified contact (and the listener's onion private key in Tor mode) inside the encrypted vault. Saved chats are restored on vault unlock and reconnect automatically without using the relay:
 
-- In `--local` mode, reconnect starts immediately. In Tor mode, it starts once Tor bootstrap is Ready; if Tor fails, pending restored chats become Closed with an error.
+- In `--local` mode, reconnect starts immediately. In Tor mode, it starts once Tor bootstrap is Ready; if Tor fails, pending restored chats become Closed with an error. A saved dialer uses the same direct supervisor: a first dial after ~0.3 seconds, then retries every ~5 seconds.
 - A saved listener binds a fresh loopback port and republishes the **same** v3 onion address using the saved private key (in `--local`, it binds the saved loopback port instead), then runs Noise XX as responder with the saved pin as the expected remote key and the saved prologue.
 - A saved dialer connects to the saved peer host:port and runs Noise XX as initiator with the saved pin and saved prologue.
 - Saved-contact reconnect uses **no relay**, no pairing code, no invite token, and no `AUTH` line. The prologue (derived from the token in invite mode) is stored encrypted in the vault; the token itself is not stored.

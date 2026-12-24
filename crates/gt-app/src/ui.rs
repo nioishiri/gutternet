@@ -11,6 +11,7 @@ use opentui::widget::SelectOption;
 use zeroize::Zeroize;
 
 use crate::backend::{BackendConfig, BackendHandle};
+use crate::i18n::{Key, Lang};
 use crate::model::{
     BackendEvent, ChatMode, ChatPhase, ChatView, NoticeLevel, Passphrase, TorView, UiCommand,
     VaultView,
@@ -49,6 +50,7 @@ enum VaultEntry {
 }
 
 struct UiState {
+    lang: Lang,
     vault: VaultView,
     vault_entry: VaultEntry,
     vault_input: String,
@@ -114,34 +116,61 @@ struct Widgets {
     notice_text: Text,
 }
 
+/// Initial values passed to the UI before the backend sends its first event.
+struct UiInit {
+    lang: Lang,
+    vault: VaultView,
+    vault_path: String,
+    relay: Option<String>,
+}
+
 /// Build and run the OpenTUI application. Blocks the calling (UI) thread until
 /// the user quits, then shuts the backend down.
 pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
     let app = App::new(AppOptions::default())?;
-    let relay_display = config.relay.as_ref().map(|r| r.display());
     let initial_vault = if config.ephemeral {
         VaultView::Unlocked { persistent: false }
     } else {
         VaultView::Initializing
     };
-    let vault_path_display = config.data_dir.join(VAULT_FILE_NAME).display().to_string();
+    let init = UiInit {
+        lang: config.lang,
+        vault: initial_vault,
+        vault_path: config.data_dir.join(VAULT_FILE_NAME).display().to_string(),
+        relay: config.relay.as_ref().map(|r| r.display()),
+    };
     let backend = BackendHandle::spawn(app.proxy(), config);
     let cmd_tx = backend.sender();
+    let (_widgets, _state) = install_ui(&app, init, cmd_tx);
+    let result = app.run();
+    backend.shutdown();
+    result
+}
+
+/// Build every widget and handler on `app` and return the handles a test needs.
+fn install_ui(
+    app: &App,
+    init: UiInit,
+    cmd_tx: tokio::sync::mpsc::UnboundedSender<UiCommand>,
+) -> (Widgets, Rc<RefCell<UiState>>) {
+    let app = app.clone();
+    let lang = init.lang;
     let theme = app.theme();
     let state = Rc::new(RefCell::new(UiState {
-        vault: initial_vault,
+        lang,
+        vault: init.vault,
         vault_entry: VaultEntry::None,
         vault_input: String::new(),
         vault_pending: None,
         vault_error: None,
-        vault_path: vault_path_display,
+        vault_path: init.vault_path,
         tor: TorView::Starting,
         chats: Vec::new(),
         active_chat: None,
         panel: Panel::Welcome,
         input_action: InputAction::JoinCode,
         pending_open_newest: false,
-        relay: relay_display,
+        relay: init.relay,
         focused_panel: None,
         focused_chat: None,
         last_sas_key: None,
@@ -153,27 +182,23 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
         .fg(theme.background)
         .bg(theme.accent)
         .bold();
-    let tagline = Text::new(&app, " P2P over Tor ").fg(theme.muted);
+    let tagline = Text::new(&app, lang.tr(Key::Tagline)).fg(theme.muted);
     let spacer = View::new(&app).grow(1.0).height(1);
-    let tor_text = Text::new(&app, "Tor: запуск…").fg(theme.warning);
+    let tor_text = Text::new(&app, lang.tr(Key::TorStarting)).fg(theme.warning);
 
     // ---- Sidebar ----------------------------------------------------------
     let sidebar_select = Select::new(&app)
         .show_description(true)
         .show_scroll_indicator(true)
         .grow(1.0);
-    let sidebar_empty = Text::new(
-        &app,
-        "Чатов пока нет.\n\nСоздайте код или приглашение справа.",
-    )
-    .fg(theme.muted);
-    let sidebar_hint = Text::new(&app, "Ctrl+L — фокус • Ctrl+N — новый чат").fg(theme.muted);
+    let sidebar_empty = Text::new(&app, lang.tr(Key::SidebarEmpty)).fg(theme.muted);
+    let sidebar_hint = Text::new(&app, lang.tr(Key::SidebarHint)).fg(theme.muted);
     let sidebar = View::new(&app)
         .width(29)
         .border(BorderStyle::Rounded)
         .border_color(theme.border)
         .highlight_focus()
-        .title(" Чаты ")
+        .title(lang.tr(Key::SidebarTitle))
         .padding_x(1)
         .gap(1)
         .child(&sidebar_select)
@@ -181,7 +206,7 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
         .child(&sidebar_hint);
 
     // ---- Vault panel ------------------------------------------------------
-    let vault_title = Text::new(&app, "Зашифрованное хранилище")
+    let vault_title = Text::new(&app, lang.tr(Key::VaultTitle))
         .fg(theme.accent)
         .bold();
     let vault_path = Text::new(&app, "").fg(theme.muted);
@@ -191,12 +216,12 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
     let vault_setup_select = Select::new(&app)
         .options([
             SelectOption::new(
-                "Создать хранилище",
-                "Зашифровать контакты, пины и ключи паролем (Argon2id + XChaCha20-Poly1305)",
+                lang.tr(Key::VaultSetupCreate),
+                lang.tr(Key::VaultSetupCreateDesc),
             ),
             SelectOption::new(
-                "Продолжить без сохранения",
-                "Эфемерный режим: ничего не пишется на диск",
+                lang.tr(Key::VaultSetupEphemeral),
+                lang.tr(Key::VaultSetupEphemeralDesc),
             ),
         ])
         .show_description(true)
@@ -209,56 +234,43 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
         .grow(1.0)
         .gap(1)
         .padding_x(2)
-        .padding_y(1)
-        .child(
-            &View::new(&app)
-                .grow(1.0)
-                .border(BorderStyle::Rounded)
-                .border_color(theme.border)
-                .title(" Хранилище ")
-                .padding_x(2)
-                .padding_y(1)
-                .gap(1)
-                .child(&vault_title)
-                .child(&vault_path)
-                .child(&vault_hint)
-                .child(&vault_setup_select)
-                .child(&vault_secret_label)
-                .child(&vault_secret)
-                .child(&vault_status)
-                .child(&vault_footer),
-        );
+        .child(&vault_title)
+        .child(&vault_path)
+        .child(&vault_hint)
+        .child(&vault_setup_select)
+        .child(&vault_secret_label)
+        .child(&vault_secret)
+        .child(&vault_status)
+        .child(&vault_footer);
 
     // ---- Welcome panel ----------------------------------------------------
-    let welcome_title = Text::new(&app, "Приватный P2P-чат через Tor")
+    let welcome_title = Text::new(&app, lang.tr(Key::WelcomeTitle))
         .fg(theme.accent)
         .bold();
-    let welcome_intro = Text::new(
-        &app,
-        "Без аккаунтов. Переписка идёт напрямую между onion-сервисами, relay отключается.",
-    )
-    .fg(theme.foreground);
+    let welcome_intro = Text::new(&app, lang.tr(Key::WelcomeIntro)).fg(theme.foreground);
     let welcome_status = Text::new(&app, "").fg(theme.muted);
     let welcome_select = Select::new(&app)
         .options([
-            SelectOption::new("Создать код", "Кодовое слово для знакомства через relay"),
-            SelectOption::new("Ввести код", "Подключиться по коду собеседника"),
             SelectOption::new(
-                "Создать приглашение",
-                "Прямой P2P без relay: одноразовая ссылка",
+                lang.tr(Key::WelcomeCreateCode),
+                lang.tr(Key::WelcomeCreateCodeDesc),
             ),
             SelectOption::new(
-                "Импортировать приглашение",
-                "Вставить ссылку gutternet://invite/…",
+                lang.tr(Key::WelcomeJoinCode),
+                lang.tr(Key::WelcomeJoinCodeDesc),
+            ),
+            SelectOption::new(
+                lang.tr(Key::WelcomeCreateInvite),
+                lang.tr(Key::WelcomeCreateInviteDesc),
+            ),
+            SelectOption::new(
+                lang.tr(Key::WelcomeImportInvite),
+                lang.tr(Key::WelcomeImportInviteDesc),
             ),
         ])
         .show_description(true)
         .grow(1.0);
-    let welcome_footer = Text::new(
-        &app,
-        "Код: 6 цифр + 8 слов; relay видит только слот и тайминг.",
-    )
-    .fg(theme.muted);
+    let welcome_footer = Text::new(&app, lang.tr(Key::WelcomeFooter)).fg(theme.muted);
     let welcome_panel = View::new(&app)
         .grow(1.0)
         .gap(1)
@@ -274,7 +286,7 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
     let input_title = Text::new(&app, "").fg(theme.accent).bold();
     let input_hint = Text::new(&app, "").fg(theme.foreground);
     let text_input = Input::new(&app).max_length(1000).grow(1.0);
-    let input_footer = Text::new(&app, "Enter — продолжить • Esc — отмена").fg(theme.muted);
+    let input_footer = Text::new(&app, lang.tr(Key::InputFooter)).fg(theme.muted);
     let input_panel = View::new(&app)
         .grow(1.0)
         .gap(1)
@@ -293,17 +305,15 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
         .child(&input_footer);
 
     // ---- Code status panel ------------------------------------------------
-    let code_title = Text::new(&app, "Кодовое слово").fg(theme.accent).bold();
+    let code_title = Text::new(&app, lang.tr(Key::CodeWordTitle))
+        .fg(theme.accent)
+        .bold();
     let code_text = Text::new(&app, "")
         .fg(theme.foreground)
         .bold()
         .selectable(true)
         .wrap(WrapMode::Char);
-    let code_hint = Text::new(
-        &app,
-        "Передайте код собеседнику по любому каналу (голосом, в другом мессенджере, лично). Секретные слова не уходят на relay.",
-    )
-    .fg(theme.muted);
+    let code_hint = Text::new(&app, lang.tr(Key::CodeHintShare)).fg(theme.muted);
     let code_status = Text::new(&app, "").fg(theme.warning);
     let code_panel = View::new(&app)
         .grow(1.0)
@@ -313,7 +323,7 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
         .child(
             &View::new(&app)
                 .border(BorderStyle::Rounded)
-                .title(" Код ")
+                .title(lang.tr(Key::CodePanelTitle))
                 .padding_x(2)
                 .padding_y(1)
                 .gap(1)
@@ -324,17 +334,15 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
         );
 
     // ---- Invite panel -----------------------------------------------------
-    let invite_title = Text::new(&app, "Приглашение").fg(theme.accent).bold();
+    let invite_title = Text::new(&app, lang.tr(Key::InviteTitle))
+        .fg(theme.accent)
+        .bold();
     let invite_text = Text::new(&app, "")
         .fg(theme.foreground)
         .bold()
         .selectable(true)
         .wrap(WrapMode::Char);
-    let invite_hint = Text::new(
-        &app,
-        "Передайте приглашение собеседнику. Пока этот чат открыт, приложение принимает одно прямое подключение по нему.",
-    )
-    .fg(theme.muted);
+    let invite_hint = Text::new(&app, lang.tr(Key::InviteHint)).fg(theme.muted);
     let invite_status = Text::new(&app, "").fg(theme.warning);
     let invite_panel = View::new(&app)
         .grow(1.0)
@@ -344,7 +352,7 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
         .child(
             &View::new(&app)
                 .border(BorderStyle::Rounded)
-                .title(" Приглашение ")
+                .title(lang.tr(Key::InvitePanelTitle))
                 .padding_x(2)
                 .padding_y(1)
                 .gap(1)
@@ -355,20 +363,16 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
         );
 
     // ---- SAS panel --------------------------------------------------------
-    let sas_title = Text::new(&app, "Сверка кода безопасности")
+    let sas_title = Text::new(&app, lang.tr(Key::SasTitle))
         .fg(theme.accent)
         .bold();
     let sas_code = Text::new(&app, "")
         .fg(theme.foreground)
         .bold()
         .selectable(true);
-    let sas_hint = Text::new(
-        &app,
-        "Сравните этот код с собеседником по другому каналу (голосом или лично). Если коды различаются — знакомство нужно отменить: кто-то может вмешиваться в соединение.",
-    )
-    .fg(theme.foreground);
+    let sas_hint = Text::new(&app, lang.tr(Key::SasHint)).fg(theme.foreground);
     let sas_select = Select::new(&app)
-        .options(["Код совпадает — продолжить", "Код не совпадает — отменить"])
+        .options([lang.tr(Key::SasOptionAccept), lang.tr(Key::SasOptionReject)])
         .show_description(false)
         .grow(1.0);
     let sas_panel = View::new(&app)
@@ -382,22 +386,22 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
         .child(&sas_select);
 
     // ---- Key-change recovery panels --------------------------------------
-    let mismatch_title = Text::new(&app, "Ключ собеседника изменился")
+    let mismatch_title = Text::new(&app, lang.tr(Key::MismatchTitle))
         .fg(theme.error)
         .bold();
-    let mismatch_text = Text::new(
-        &app,
-        "Пин не совпадает с ключом собеседника: соединение отклонено, новый ключ не доверяется. Это переустановка приложения или вмешательство. Сброс удалит контакт, ключи, onion-сервис и историю (в хранилище — если чат сохранён); затем нужно заново спариться и сверить код.",
-    )
-    .fg(theme.foreground)
-    .wrap(WrapMode::Word);
+    let mismatch_text = Text::new(&app, lang.tr(Key::MismatchText))
+        .fg(theme.foreground)
+        .wrap(WrapMode::Word);
     let mismatch_select = Select::new(&app)
         .options([
             SelectOption::new(
-                "Сбросить ключ и спариться заново",
-                "Удалить сохранённый контакт и историю",
+                lang.tr(Key::MismatchResetOption),
+                lang.tr(Key::MismatchResetDesc),
             ),
-            SelectOption::new("Оставить как есть", "Чат останется отключённым"),
+            SelectOption::new(
+                lang.tr(Key::MismatchKeepOption),
+                lang.tr(Key::MismatchKeepDesc),
+            ),
         ])
         .show_description(false)
         .grow(1.0);
@@ -411,7 +415,7 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
                 .grow(1.0)
                 .border(BorderStyle::Rounded)
                 .border_color(theme.error)
-                .title(" Смена ключа ")
+                .title(lang.tr(Key::MismatchPanelTitle))
                 .padding_x(2)
                 .padding_y(1)
                 .gap(1)
@@ -420,19 +424,19 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
                 .child(&mismatch_select),
         );
 
-    let reset_confirm_title = Text::new(&app, "Подтвердите сброс ключа")
+    let reset_confirm_title = Text::new(&app, lang.tr(Key::ResetConfirmTitle))
         .fg(theme.error)
         .bold();
-    let reset_confirm_text = Text::new(
-        &app,
-        "Будут удалены данные этого чата в текущей сессии и в хранилище (если чат сохранён): контакт, пин, ключи, onion-сервис и история. Затем нужно заново спариться и сверить код безопасности. Продолжить?",
-    )
-    .fg(theme.foreground)
-    .wrap(WrapMode::Word);
+    let reset_confirm_text = Text::new(&app, lang.tr(Key::ResetConfirmText))
+        .fg(theme.foreground)
+        .wrap(WrapMode::Word);
     let reset_confirm_select = Select::new(&app)
         .options([
-            SelectOption::new("Нет, вернуться", "Ничего не менять"),
-            SelectOption::new("Да, удалить контакт и историю", ""),
+            SelectOption::new(
+                lang.tr(Key::ResetConfirmNo),
+                lang.tr(Key::ResetConfirmNoDesc),
+            ),
+            SelectOption::new(lang.tr(Key::ResetConfirmYes), ""),
         ])
         .show_description(false)
         .grow(1.0);
@@ -446,7 +450,7 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
                 .grow(1.0)
                 .border(BorderStyle::Rounded)
                 .border_color(theme.error)
-                .title(" Подтверждение ")
+                .title(lang.tr(Key::ResetConfirmPanelTitle))
                 .padding_x(2)
                 .padding_y(1)
                 .gap(1)
@@ -460,14 +464,10 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
     let chat_status = Text::new(&app, "").fg(theme.warning);
     let chat_messages = ScrollBox::new(&app).sticky(true).grow(1.0).scrollbars(true);
     let msg_input = Input::new(&app)
-        .placeholder("Сообщение…")
+        .placeholder(lang.tr(Key::ChatPlaceholder))
         .max_length(4000)
         .grow(1.0);
-    let chat_hint = Text::new(
-        &app,
-        "Enter — отправить • Ctrl+L — список чатов • Ctrl+N — новый чат • Ctrl+Q — выход",
-    )
-    .fg(theme.muted);
+    let chat_hint = Text::new(&app, lang.tr(Key::ChatHintOnline)).fg(theme.muted);
     let chat_panel = View::new(&app)
         .grow(1.0)
         .gap(1)
@@ -494,13 +494,8 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
         .child(&chat_hint);
 
     // ---- Footer -----------------------------------------------------------
-    let notice_text =
-        Text::new(&app, " Готов к работе. Tor запускается автоматически.").fg(theme.muted);
-    let help_text = Text::new(
-        &app,
-        " Ctrl+Q выход · Ctrl+N меню · Ctrl+L чаты · Ctrl+I ввод",
-    )
-    .fg(theme.muted);
+    let notice_text = Text::new(&app, lang.tr(Key::InitialNotice)).fg(theme.muted);
+    let help_text = Text::new(&app, lang.tr(Key::HelpText)).fg(theme.muted);
 
     // ---- Main layout ------------------------------------------------------
     let main = View::new(&app)
@@ -736,13 +731,14 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
             (app.clone(), widgets.clone(), state.clone(), cmd_tx.clone());
         move |_cx, value: &str| {
             let action = state.borrow().input_action;
+            let lang = state.borrow().lang;
             let value = value.trim().to_string();
             if value.is_empty() {
                 set_notice(
                     &app,
                     &widgets,
                     NoticeLevel::Error,
-                    "Поле пустое".to_string(),
+                    lang.tr(Key::NoticeFieldEmpty).to_string(),
                 );
                 return;
             }
@@ -761,7 +757,7 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
                 &app,
                 &widgets,
                 NoticeLevel::Info,
-                "Запрос отправлен…".to_string(),
+                lang.tr(Key::NoticeRequestSent).to_string(),
             );
             refresh_ui(&app, &widgets, &state);
         }
@@ -864,6 +860,31 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
         }
     });
 
+    // Ctrl+C copies the secret shown on the active panel. On other panels the
+    // default Ctrl+C behavior is left untouched.
+    app.on_key_capture({
+        let (app, widgets, state) = (app.clone(), widgets.clone(), state.clone());
+        move |cx, key| {
+            if !key.matches("ctrl+c") {
+                return;
+            }
+            let found = {
+                let s = state.borrow();
+                let active = s
+                    .active_chat
+                    .as_ref()
+                    .and_then(|id| s.chats.iter().find(|c| &c.id == id));
+                copy_target(s.panel, active).map(|(target, value)| (target, value.to_string()))
+            };
+            let Some((target, value)) = found else {
+                return;
+            };
+            cx.prevent_default();
+            cx.stop_propagation();
+            copy_value(&app, &widgets, &state, target, &value);
+        }
+    });
+
     // Global shortcuts (keys bubble here from the focused widget).
     app.on_key({
         let (app, widgets, state, cmd_tx) =
@@ -957,9 +978,7 @@ pub fn run_ui(config: BackendConfig) -> opentui::Result<()> {
     });
 
     refresh_ui(&app, &widgets, &state);
-    let result = app.run();
-    backend.shutdown();
-    result
+    (widgets, state)
 }
 
 fn set_notice(app: &App, widgets: &Widgets, level: NoticeLevel, text: String) {
@@ -974,26 +993,97 @@ fn set_notice(app: &App, widgets: &Widgets, level: NoticeLevel, text: String) {
     });
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyTarget {
+    Code,
+    Invite,
+    Sas,
+    SessionCode,
+}
+
+impl CopyTarget {
+    fn label_key(self) -> Key {
+        match self {
+            Self::Code => Key::CopyLabelCode,
+            Self::Invite => Key::CopyLabelInvite,
+            Self::Sas => Key::CopyLabelSafety,
+            Self::SessionCode => Key::CopyLabelSafety,
+        }
+    }
+}
+
+/// The clipboard value for the current panel, if that panel displays a secret
+/// that can be copied with Ctrl+C.
+fn copy_target(panel: Panel, active: Option<&ChatView>) -> Option<(CopyTarget, &str)> {
+    let chat = active?;
+    if chat.phase == ChatPhase::Closed {
+        return None;
+    }
+    let (target, value) = match panel {
+        Panel::CodeStatus => match (&chat.code, &chat.invite) {
+            (Some(code), _) => (CopyTarget::Code, code.as_str()),
+            (None, Some(invite)) => (CopyTarget::Invite, invite.as_str()),
+            _ => return None,
+        },
+        Panel::Invite => (CopyTarget::Invite, chat.invite.as_deref()?),
+        Panel::Sas => (CopyTarget::Sas, chat.sas.as_deref()?),
+        Panel::Chat => (CopyTarget::SessionCode, chat.safety_code.as_deref()?),
+        _ => return None,
+    };
+    Some((target, value))
+}
+
+fn copy_notice(lang: Lang, target: CopyTarget, copied: bool) -> (NoticeLevel, String) {
+    if copied {
+        (
+            NoticeLevel::Info,
+            lang.copy_done(lang.tr(target.label_key())),
+        )
+    } else {
+        (
+            NoticeLevel::Error,
+            lang.tr(Key::CopyUnavailable).to_string(),
+        )
+    }
+}
+
+fn copy_value(
+    app: &App,
+    widgets: &Widgets,
+    state: &Rc<RefCell<UiState>>,
+    target: CopyTarget,
+    value: &str,
+) {
+    let lang = state.borrow().lang;
+    let notice = copy_notice(lang, target, app.copy_to_clipboard(value));
+    set_notice(app, widgets, notice.0, notice.1);
+}
+
 fn open_input(app: &App, widgets: &Widgets, state: &Rc<RefCell<UiState>>, action: InputAction) {
-    {
+    let lang = {
         let mut s = state.borrow_mut();
         s.input_action = action;
         s.active_chat = None;
         s.panel = Panel::Input;
         s.pending_open_newest = false;
-    }
+        s.lang
+    };
     match action {
         InputAction::JoinCode => {
-            widgets.input_title.set_text("Ввод кодового слова");
-            widgets.input_hint.set_text("Вставьте код, созданный собеседником: 6 цифр и 8 слов через дефис. Затем нажмите Enter.");
+            widgets.input_title.set_text(lang.tr(Key::InputJoinTitle));
+            widgets.input_hint.set_text(lang.tr(Key::InputJoinHint));
             widgets.text_input.set_value("");
-            widgets.text_input.placeholder("123456-word1-word2-…-word8");
+            widgets
+                .text_input
+                .placeholder(lang.tr(Key::InputJoinPlaceholder));
         }
         InputAction::ImportInvite => {
-            widgets.input_title.set_text("Импорт приглашения");
-            widgets.input_hint.set_text("Вставьте приглашение вида gutternet://invite/v1/<onion>:<port>/<token> и нажмите Enter.");
+            widgets.input_title.set_text(lang.tr(Key::InputInviteTitle));
+            widgets.input_hint.set_text(lang.tr(Key::InputInviteHint));
             widgets.text_input.set_value("");
-            widgets.text_input.placeholder("gutternet://invite/v1/…");
+            widgets
+                .text_input
+                .placeholder(lang.tr(Key::InputInvitePlaceholder));
         }
     }
     refresh_ui(app, widgets, state);
@@ -1005,6 +1095,7 @@ fn submit_vault_entry(
     state: &Rc<RefCell<UiState>>,
     cmd_tx: &tokio::sync::mpsc::UnboundedSender<UiCommand>,
 ) {
+    let lang = state.borrow().lang;
     let entry = state.borrow().vault_entry;
     match entry {
         VaultEntry::Unlock => {
@@ -1018,7 +1109,7 @@ fn submit_vault_entry(
             if value.is_empty() {
                 let mut s = state.borrow_mut();
                 s.vault_entry = VaultEntry::Unlock;
-                s.vault_error = Some("Введите пароль.".to_string());
+                s.vault_error = Some(lang.tr(Key::VaultErrorEmpty).to_string());
                 drop(s);
                 refresh_ui(app, widgets, state);
                 return;
@@ -1031,8 +1122,7 @@ fn submit_vault_entry(
         VaultEntry::CreateFirst => {
             let too_short = state.borrow().vault_input.chars().count() < 8;
             if too_short {
-                state.borrow_mut().vault_error =
-                    Some("Пароль должен содержать минимум 8 символов.".to_string());
+                state.borrow_mut().vault_error = Some(lang.tr(Key::VaultErrorTooShort).to_string());
                 refresh_ui(app, widgets, state);
                 return;
             }
@@ -1057,7 +1147,7 @@ fn submit_vault_entry(
                 s.vault_pending = None;
                 s.vault_entry = VaultEntry::CreateFirst;
                 s.vault_input.zeroize();
-                s.vault_error = Some("Пароли не совпадают. Попробуйте снова.".to_string());
+                s.vault_error = Some(lang.tr(Key::VaultErrorMismatch).to_string());
                 drop(s);
                 refresh_ui(app, widgets, state);
                 return;
@@ -1121,6 +1211,7 @@ fn phase_icon(phase: ChatPhase) -> &'static str {
 fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
     let theme = app.theme();
     let (
+        lang,
         vault,
         vault_entry,
         vault_input,
@@ -1135,6 +1226,7 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
     ) = {
         let s = state.borrow();
         (
+            s.lang,
             s.vault.clone(),
             s.vault_entry,
             s.vault_input.clone(),
@@ -1152,17 +1244,14 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
 
     // Tor status in the header.
     let (tor_label, tor_color) = match &tor {
-        TorView::Starting => ("Tor: запуск…".to_string(), theme.warning),
+        TorView::Starting => (lang.tr(Key::TorStarting).to_string(), theme.warning),
         TorView::Bootstrapping { percent, summary } => (
-            format!("Tor: {percent}% {}", truncate_text(summary, 28)),
+            lang.tor_bootstrapping(*percent, &truncate_text(summary, 28)),
             theme.warning,
         ),
-        TorView::Ready { local: true } => ("Режим: локальный тест".to_string(), theme.warning),
-        TorView::Ready { local: false } => ("Tor: подключён".to_string(), theme.success),
-        TorView::Failed(err) => (
-            format!("Tor: ошибка — {}", truncate_text(err, 40)),
-            theme.error,
-        ),
+        TorView::Ready { local: true } => (lang.tr(Key::TorLocalMode).to_string(), theme.warning),
+        TorView::Ready { local: false } => (lang.tr(Key::TorConnected).to_string(), theme.success),
+        TorView::Failed(err) => (lang.tor_error(&truncate_text(err, 40)), theme.error),
     };
     w.tor_text.set_text(tor_label);
     w.tor_text.fg(tor_color);
@@ -1179,7 +1268,7 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
                     format!("{} {}", phase_icon(c.phase), c.title),
                     format!(
                         "{} — {}",
-                        c.phase.label(),
+                        c.phase.label(lang),
                         truncate_text(&c.status_text, 46)
                     ),
                 )
@@ -1193,8 +1282,8 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
 
     // Welcome panel relay note.
     let relay_line = match &relay {
-        Some(r) => format!("Rendezvous-relay: {r}"),
-        None => "Relay не настроен: кодовое слово недоступно, используйте приглашение (--relay <onion[:port]>).".to_string(),
+        Some(r) => lang.welcome_relay_some(r),
+        None => lang.tr(Key::WelcomeRelayNone).to_string(),
     };
     w.welcome_status.set_text(relay_line);
     w.welcome_status.fg(if relay.is_some() {
@@ -1257,7 +1346,7 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
     // Fill the visible panel.
     match desired_panel {
         Panel::Vault => {
-            w.vault_path.set_text(format!("Файл: {vault_path}"));
+            w.vault_path.set_text(lang.vault_path(&vault_path));
             let secret_visible = matches!(
                 vault_entry,
                 VaultEntry::Unlock | VaultEntry::CreateFirst | VaultEntry::CreateConfirm
@@ -1271,58 +1360,52 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
             let (title, hint, label, footer): (&str, &str, &str, &str) = match (&vault, vault_entry)
             {
                 (VaultView::Initializing, _) => (
-                    "Проверка хранилища",
-                    "Проверяем наличие локального зашифрованного хранилища…",
+                    lang.tr(Key::VaultInitializingTitle),
+                    lang.tr(Key::VaultInitializingHint),
                     "",
-                    "Ctrl+Q — выход",
+                    lang.tr(Key::VaultQuitFooter),
                 ),
                 (VaultView::Setup, VaultEntry::None) => (
-                    "Хранилище не создано",
-                    "Создайте зашифрованное локальное хранилище для контактов, пинов и ключей или продолжите без сохранения на диск.",
+                    lang.tr(Key::VaultSetupTitle),
+                    lang.tr(Key::VaultSetupHint),
                     "",
-                    "Enter — выбрать • Ctrl+Q — выход",
+                    lang.tr(Key::VaultSetupFooter),
                 ),
-                (VaultView::Setup, VaultEntry::CreateFirst) => (
-                    "Создание хранилища",
-                    "Придумайте пароль от хранилища (минимум 8 символов). Восстановить забытый пароль невозможно.",
-                    "Пароль:",
-                    "Enter — продолжить • Esc — назад • Ctrl+Q — выход",
+                (VaultView::Setup, VaultEntry::CreateFirst | VaultEntry::Unlock) => (
+                    lang.tr(Key::VaultCreateTitle),
+                    lang.tr(Key::VaultCreateHintFirst),
+                    lang.tr(Key::VaultCreateLabel),
+                    lang.tr(Key::VaultCreateFooterFirst),
                 ),
                 (VaultView::Setup, VaultEntry::CreateConfirm) => (
-                    "Создание хранилища",
-                    "Повторите пароль, чтобы исключить опечатку.",
-                    "Повторите пароль:",
-                    "Enter — создать • Esc — назад • Ctrl+Q — выход",
-                ),
-                (VaultView::Setup, VaultEntry::Unlock) => (
-                    "Создание хранилища",
-                    "Придумайте пароль от хранилища (минимум 8 символов).",
-                    "Пароль:",
-                    "Enter — продолжить • Esc — назад • Ctrl+Q — выход",
+                    lang.tr(Key::VaultCreateTitle),
+                    lang.tr(Key::VaultCreateHintConfirm),
+                    lang.tr(Key::VaultCreateLabelConfirm),
+                    lang.tr(Key::VaultCreateFooterConfirm),
                 ),
                 (VaultView::Locked, VaultEntry::Unlock) => (
-                    "Разблокировка хранилища",
-                    "Введите пароль от vault.json.enc. Пароль не сохраняется и не логируется.",
-                    "Пароль:",
-                    "Enter — разблокировать • Ctrl+Q — выход",
+                    lang.tr(Key::VaultLockedTitle),
+                    lang.tr(Key::VaultLockedHint),
+                    lang.tr(Key::VaultCreateLabel),
+                    lang.tr(Key::VaultLockedFooter),
                 ),
                 (VaultView::Locked, _) => (
-                    "Разблокировка хранилища",
-                    "Идёт расшифровка хранилища…",
+                    lang.tr(Key::VaultLockedTitle),
+                    lang.tr(Key::VaultDecryptingHint),
                     "",
-                    "Ctrl+Q — выход",
+                    lang.tr(Key::VaultQuitFooter),
                 ),
                 (VaultView::Busy { exists: true }, _) => (
-                    "Разблокировка хранилища",
-                    "Идёт вывод ключа Argon2id (64 MiB, t=3, p=1)…",
+                    lang.tr(Key::VaultLockedTitle),
+                    lang.tr(Key::VaultBusyHint),
                     "",
-                    "Ctrl+Q — выход",
+                    lang.tr(Key::VaultQuitFooter),
                 ),
                 (VaultView::Busy { exists: false }, _) => (
-                    "Создание хранилища",
-                    "Идёт вывод ключа Argon2id (64 MiB, t=3, p=1)…",
+                    lang.tr(Key::VaultCreateTitle),
+                    lang.tr(Key::VaultBusyHint),
                     "",
-                    "Ctrl+Q — выход",
+                    lang.tr(Key::VaultQuitFooter),
                 ),
                 (VaultView::Unlocked { .. }, _) => ("", "", "", ""),
             };
@@ -1341,14 +1424,17 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
                 (err.clone(), theme.error)
             } else {
                 let text = match (&vault, vault_entry) {
-                    (VaultView::Initializing, _) => "Проверка локального хранилища…",
-                    (VaultView::Setup, VaultEntry::None) => "Выберите действие",
-                    (VaultView::Setup, VaultEntry::CreateFirst) => "Минимум 8 символов",
-                    (VaultView::Setup, VaultEntry::CreateConfirm) => "Повторите пароль",
-                    (VaultView::Setup, VaultEntry::Unlock) => "Минимум 8 символов",
-                    (VaultView::Locked, VaultEntry::Unlock) => "Хранилище заблокировано",
-                    (VaultView::Locked, _) => "Разблокировка…",
-                    (VaultView::Busy { .. }, _) => "Идёт вывод ключа Argon2id…",
+                    (VaultView::Initializing, _) => lang.tr(Key::VaultInitializingStatus),
+                    (VaultView::Setup, VaultEntry::None) => lang.tr(Key::VaultSetupStatus),
+                    (VaultView::Setup, VaultEntry::CreateFirst | VaultEntry::Unlock) => {
+                        lang.tr(Key::VaultCreateStatusFirst)
+                    }
+                    (VaultView::Setup, VaultEntry::CreateConfirm) => {
+                        lang.tr(Key::VaultCreateStatusConfirm)
+                    }
+                    (VaultView::Locked, VaultEntry::Unlock) => lang.tr(Key::VaultLockedStatus),
+                    (VaultView::Locked, _) => lang.tr(Key::VaultUnlockingStatus),
+                    (VaultView::Busy { .. }, _) => lang.tr(Key::VaultBusyStatus),
                     (VaultView::Unlocked { .. }, _) => "",
                 };
                 let color = match &vault {
@@ -1374,14 +1460,15 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
                     ChatPhase::Closed => theme.error,
                     _ => theme.accent,
                 };
-                let mut header = format!("{}  •  {}", chat.title, chat.phase.label());
+                let mut header = format!("{}  •  {}", chat.title, chat.phase.label(lang));
                 if matches!(
                     chat.phase,
                     ChatPhase::Online | ChatPhase::Offline | ChatPhase::Connecting
                 ) {
-                    header.push_str("  •  E2EE Noise XX");
+                    header.push_str("  •  ");
+                    header.push_str(lang.tr(Key::ChatE2ee));
                     if let Some(code) = &chat.safety_code {
-                        header.push_str(&format!("  •  код сессии: {code}"));
+                        header.push_str(&lang.chat_session_code_suffix(code));
                     }
                 }
                 w.chat_header.set_text(header);
@@ -1401,14 +1488,10 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
                 w.chat_messages.clear();
                 if chat.messages.is_empty() {
                     let hint = match chat.phase {
-                        ChatPhase::Online => "Соединение установлено. Напишите первое сообщение.",
-                        ChatPhase::Offline => {
-                            "Собеседник не в сети. Сообщения будут ждать и отправятся при восстановлении соединения."
-                        }
-                        ChatPhase::Connecting => {
-                            "Устанавливаем прямой P2P-канал. Можно написать заранее — сообщение уйдёт, когда собеседник подключится."
-                        }
-                        _ => "Сообщений пока нет.",
+                        ChatPhase::Online => lang.tr(Key::ChatEmptyOnline),
+                        ChatPhase::Offline => lang.tr(Key::ChatEmptyOffline),
+                        ChatPhase::Connecting => lang.tr(Key::ChatEmptyConnecting),
+                        _ => lang.tr(Key::ChatEmptyDefault),
                     };
                     w.chat_messages
                         .add(&Text::new(app, hint).fg(theme.muted).wrap(WrapMode::Word));
@@ -1416,9 +1499,9 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
                     for msg in &chat.messages {
                         let text = if msg.outgoing {
                             let marker = msg.status.map(|s| s.marker()).unwrap_or("");
-                            format!("Вы {marker}: {}", msg.body)
+                            lang.chat_message_outgoing(marker, &msg.body)
                         } else {
-                            format!("Собеседник: {}", msg.body)
+                            lang.chat_message_incoming(&msg.body)
                         };
                         let color = if msg.outgoing {
                             theme.accent
@@ -1430,15 +1513,18 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
                     }
                 }
                 w.chat_messages.scroll_to_bottom();
-                w.chat_hint.set_text(match chat.phase {
-                    ChatPhase::Online => {
-                        "Enter — отправить • Ctrl+L — список чатов • Ctrl+N — новый чат • Ctrl+Q — выход"
-                    }
-                    ChatPhase::Offline | ChatPhase::Connecting => {
-                        "Сообщения копятся локально и уйдут после подключения • Ctrl+L — чаты • Ctrl+N — новый чат"
-                    }
-                    _ => "Ctrl+L — список чатов • Ctrl+N — новый чат • Ctrl+Q — выход",
-                });
+                let hint = match chat.phase {
+                    ChatPhase::Online => lang.tr(Key::ChatHintOnline),
+                    ChatPhase::Offline | ChatPhase::Connecting => lang.tr(Key::ChatHintOffline),
+                    _ => lang.tr(Key::ChatHintDefault),
+                };
+                w.chat_hint
+                    .set_text(match copy_target(desired_panel, active.as_ref()) {
+                        Some((CopyTarget::SessionCode, _)) => {
+                            format!("{hint} • {}", lang.tr(Key::CopyShortcutHint))
+                        }
+                        _ => hint.to_string(),
+                    });
             }
         }
         Panel::Sas => {
@@ -1457,11 +1543,11 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
             if let Some(chat) = &active {
                 let closed = chat.phase == ChatPhase::Closed;
                 w.code_title.set_text(if closed {
-                    "Чат закрыт".to_string()
+                    lang.tr(Key::ChatClosedTitle)
                 } else if chat.mode == ChatMode::InviteHost {
-                    "Приглашение".to_string()
+                    lang.tr(Key::InviteTitle)
                 } else {
-                    "Кодовое слово".to_string()
+                    lang.tr(Key::CodeWordTitle)
                 });
                 let main_text = chat
                     .code
@@ -1474,15 +1560,18 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
                 } else {
                     theme.foreground
                 });
-                w.code_hint.set_text(match chat.phase {
-                    ChatPhase::Closed => "Этот чат больше не активен. Нажмите Ctrl+N, чтобы создать новый.",
-                    _ if chat.code.is_some() => {
-                        "Передайте код собеседнику по любому каналу (голосом, в другом мессенджере, лично). Секретные слова не уходят на relay."
-                    }
-                    _ => "Ожидание подключения.",
-                });
+                let base_hint = match chat.phase {
+                    ChatPhase::Closed => lang.tr(Key::CodeHintClosed),
+                    _ if chat.code.is_some() => lang.tr(Key::CodeHintShare),
+                    _ => lang.tr(Key::CodeHintWaiting),
+                };
+                let hint = match copy_target(desired_panel, active.as_ref()) {
+                    Some(_) => format!("{base_hint} • {}", lang.tr(Key::CopyShortcutHint)),
+                    None => base_hint.to_string(),
+                };
+                w.code_hint.set_text(hint);
                 w.code_status
-                    .set_text(format!("{}: {}", chat.phase.label(), chat.status_text));
+                    .set_text(format!("{}: {}", chat.phase.label(lang), chat.status_text));
                 w.code_status
                     .fg(if closed { theme.error } else { theme.warning });
             }
@@ -1491,8 +1580,11 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
             if let Some(chat) = &active {
                 w.invite_text
                     .set_text(chat.invite.clone().unwrap_or_default());
-                w.invite_status
-                    .set_text(format!("{}: {}", chat.phase.label(), chat.status_text));
+                w.invite_status.set_text(format!(
+                    "{}: {}",
+                    chat.phase.label(lang),
+                    chat.status_text
+                ));
             }
         }
         Panel::KeyMismatch => {
@@ -1534,5 +1626,1151 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
             }
             Panel::Vault => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use opentui::testing::TestApp;
+    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+
+    use super::*;
+    use crate::model::{ChatView, DeliveryStatus, MessageView};
+
+    fn test_init(lang: Lang, vault: VaultView) -> UiInit {
+        UiInit {
+            lang,
+            vault,
+            vault_path: "/tmp/gutternet/vault.json.enc".into(),
+            relay: Some("relay.onion".into()),
+        }
+    }
+
+    fn chat_view(id: &str, phase: ChatPhase) -> ChatView {
+        ChatView {
+            id: id.into(),
+            title: "Peer".into(),
+            mode: ChatMode::Code,
+            phase,
+            status_text: String::new(),
+            key_mismatch: false,
+            code: None,
+            invite: None,
+            sas: None,
+            safety_code: None,
+            messages: Vec::new(),
+        }
+    }
+
+    struct UiHarness {
+        app: TestApp,
+        widgets: Widgets,
+        state: Rc<RefCell<UiState>>,
+        cmd_rx: UnboundedReceiver<UiCommand>,
+    }
+
+    impl UiHarness {
+        fn new(lang: Lang, vault: VaultView) -> Self {
+            Self::with_init(test_init(lang, vault))
+        }
+
+        fn with_init(init: UiInit) -> Self {
+            let app = TestApp::new(80, 24);
+            let (cmd_tx, cmd_rx) = unbounded_channel();
+            let (widgets, state) = install_ui(&app, init, cmd_tx);
+            let harness = Self {
+                app,
+                widgets,
+                state,
+                cmd_rx,
+            };
+            let _ = harness.app.render();
+            harness
+        }
+
+        fn send(&self, event: BackendEvent) {
+            self.app.proxy().send(event).unwrap();
+        }
+
+        fn text(&self) -> String {
+            self.app.render().text()
+        }
+
+        fn commands(&mut self) -> Vec<UiCommand> {
+            let mut out = Vec::new();
+            while let Ok(command) = self.cmd_rx.try_recv() {
+                out.push(command);
+            }
+            out
+        }
+
+        /// Mimic a command that opens the newest chat when the next snapshot arrives.
+        fn open_newest(&self, chats: Vec<ChatView>) {
+            self.state.borrow_mut().pending_open_newest = true;
+            self.send(BackendEvent::Chats(chats));
+            let _ = self.app.render();
+        }
+    }
+
+    fn has_cyrillic(text: &str) -> bool {
+        text.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c))
+    }
+
+    #[test]
+    fn welcome_and_vault_fit_80x24_and_emit_menu_commands() {
+        let mut h = UiHarness::new(Lang::Russian, VaultView::Setup);
+        let capture = h.app.render();
+        assert_eq!((capture.width, capture.height), (80, 24));
+        let text = capture.text();
+        assert_eq!(text.lines().count(), 24);
+        assert!(text.lines().all(|line| line.chars().count() <= 80));
+        assert!(text.contains("Хранилище не создано"));
+        assert!(text.contains("Создать хранилище"));
+        assert!(text.contains("Продолжить без сохранения"));
+
+        // Enter on the setup select switches to the vault creation prompt.
+        h.app.press("enter");
+        let text = h.text();
+        assert!(text.contains("Создание хранилища"));
+        assert!(text.contains("Пароль:"));
+        assert_eq!(h.commands().len(), 0);
+
+        // Esc returns to the setup menu, then Down + Enter selects ephemeral mode.
+        h.app.press("escape");
+        assert!(h.text().contains("Хранилище не создано"));
+        h.app.press("down");
+        h.app.press("enter");
+        let commands = h.commands();
+        assert!(
+            matches!(commands.as_slice(), [UiCommand::UseEphemeral]),
+            "unexpected commands: {commands:?}"
+        );
+    }
+
+    #[test]
+    fn vault_setup_validates_and_masks_passphrases() {
+        let mut h = UiHarness::new(Lang::English, VaultView::Setup);
+        h.app.press("enter");
+        h.app.press("enter");
+        assert!(
+            h.text()
+                .contains("Passphrase must be at least 8 characters.")
+        );
+
+        // Short passphrase is rejected.
+        h.app.type_text("short");
+        h.app.press("enter");
+        let text = h.text();
+        assert!(text.contains("Passphrase must be at least 8 characters."));
+        assert!(!text.contains("short"));
+
+        // A valid first passphrase advances to confirmation and stays masked.
+        h.app.type_text("longenough");
+        h.app.press("enter");
+        let text = h.text();
+        assert!(text.contains("Repeat the passphrase to rule out a typo."));
+        assert!(!text.contains("longenough"));
+        assert!(text.contains("•"));
+
+        // A mismatching confirmation restarts at the first prompt.
+        h.app.type_text("different");
+        h.app.press("enter");
+        let text = h.text();
+        assert!(text.contains("Passphrases do not match. Try again."));
+        assert!(!text.contains("different"));
+        assert_eq!(h.commands().len(), 0);
+
+        // Matching confirmation emits one CreateVault command.
+        h.app.type_text("longenough");
+        h.app.press("enter");
+        h.app.type_text("longenough");
+        h.app.press("enter");
+        let commands = h.commands();
+        assert_eq!(commands.len(), 1, "unexpected commands: {commands:?}");
+        match &commands[0] {
+            UiCommand::CreateVault { passphrase } => {
+                assert_eq!(passphrase.expose(), "longenough");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let text = h.text();
+        assert!(!text.contains("longenough"));
+    }
+
+    #[test]
+    fn locked_vault_asks_for_passphrase_and_emits_unlock() {
+        let mut h = UiHarness::new(Lang::Russian, VaultView::Initializing);
+        h.send(BackendEvent::Vault(VaultView::Locked));
+        let text = h.text();
+        assert!(text.contains("Разблокировка хранилища"));
+        assert!(text.contains("Пароль:"));
+
+        h.app.press("enter");
+        assert!(h.text().contains("Введите пароль."));
+        assert_eq!(h.commands().len(), 0);
+
+        h.app.type_text("секрет-пароль");
+        let text = h.text();
+        assert!(!text.contains("секрет-пароль"));
+        assert!(text.contains("•"));
+        h.app.press("enter");
+        let commands = h.commands();
+        assert_eq!(commands.len(), 1, "unexpected commands: {commands:?}");
+        match &commands[0] {
+            UiCommand::UnlockVault { passphrase } => {
+                assert_eq!(passphrase.expose(), "секрет-пароль");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn welcome_menu_opens_input_and_emits_join_and_import() {
+        let mut h = UiHarness::new(Lang::English, VaultView::Unlocked { persistent: false });
+        let text = h.text();
+        assert!(text.contains("Create code"));
+        assert!(text.contains("Enter code"));
+        assert!(text.contains("Create invite"));
+        assert!(text.contains("Import invite"));
+
+        // Create code.
+        h.app.press("enter");
+        assert!(matches!(h.commands().as_slice(), [UiCommand::CreateCode]));
+
+        // Enter code: Down, Enter opens the input panel.
+        h.state.borrow_mut().pending_open_newest = false;
+        h.state.borrow_mut().panel = Panel::Welcome;
+        let _ = h.text();
+        h.app.press("down");
+        h.app.press("enter");
+        let text = h.text();
+        assert!(text.contains("Enter pairing code"));
+        assert!(text.contains("Enter — continue • Esc — cancel"));
+
+        // Empty submit is rejected locally.
+        h.app.press("enter");
+        assert!(h.text().contains("The field is empty"));
+        assert_eq!(h.commands().len(), 0);
+
+        // Trimming and submit emit JoinCode.
+        h.app.type_text("  123456-word-one  ");
+        h.app.press("enter");
+        let commands = h.commands();
+        assert_eq!(commands.len(), 1);
+        match &commands[0] {
+            UiCommand::JoinCode(raw) => assert_eq!(raw, "123456-word-one"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Escape closes the input panel; Down x3, Enter opens the invite importer.
+        h.app.press("escape");
+        assert!(h.text().contains("Private P2P chat over Tor"));
+        h.app.press("down");
+        h.app.press("down");
+        h.app.press("down");
+        h.app.press("enter");
+        let text = h.text();
+        assert!(text.contains("Import invite"));
+        assert!(text.contains("gutternet://invite/v1/"));
+        h.app.type_text("gutternet://invite/v1/example");
+        h.app.press("enter");
+        let commands = h.commands();
+        assert_eq!(commands.len(), 1);
+        match &commands[0] {
+            UiCommand::ImportInvite(raw) => {
+                assert_eq!(raw, "gutternet://invite/v1/example");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sas_prompt_shows_code_and_sends_explicit_choice() {
+        let mut h = UiHarness::new(Lang::Russian, VaultView::Unlocked { persistent: false });
+        let mut chat = chat_view("chat-1", ChatPhase::AwaitingSas);
+        chat.sas = Some("ABCD-EFGH-IJKL".into());
+        chat.status_text = "Сверьте код безопасности с собеседником".into();
+        h.open_newest(vec![chat]);
+        let text = h.text();
+        assert!(text.contains("Сверка кода безопасности"));
+        assert!(text.contains("ABCD-EFGH-IJKL"));
+        assert!(text.contains("Ctrl+C — копировать"));
+
+        // Default option accepts and sends ConfirmSas { accept: true }.
+        h.app.press("enter");
+        let commands = h.commands();
+        assert_eq!(commands.len(), 1);
+        match &commands[0] {
+            UiCommand::ConfirmSas { chat_id, accept } => {
+                assert_eq!(chat_id, "chat-1");
+                assert!(*accept);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // A new SAS resets the choice; Down + Enter rejects.
+        let mut chat = chat_view("chat-1", ChatPhase::AwaitingSas);
+        chat.sas = Some("ZZZZ-ZZZZ-ZZZZ".into());
+        chat.status_text = "Сверьте код безопасности с собеседником".into();
+        h.send(BackendEvent::Chats(vec![chat]));
+        let text = h.text();
+        assert!(text.contains("ZZZZ-ZZZZ-ZZZZ"));
+        h.app.press("down");
+        h.app.press("enter");
+        let commands = h.commands();
+        assert_eq!(commands.len(), 1);
+        match &commands[0] {
+            UiCommand::ConfirmSas { chat_id, accept } => {
+                assert_eq!(chat_id, "chat-1");
+                assert!(!*accept);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn key_mismatch_needs_two_step_confirmation() {
+        let mut h = UiHarness::new(Lang::English, VaultView::Unlocked { persistent: false });
+        let mut chat = chat_view("mismatch", ChatPhase::Offline);
+        chat.key_mismatch = true;
+        chat.status_text = "Peer key changed — connection rejected".into();
+        h.open_newest(vec![chat]);
+        let text = h.text();
+        assert!(text.contains("Peer key changed"));
+        assert!(text.contains("Reset key and pair again"));
+        assert!(text.contains("Leave as is"));
+
+        // Selecting the destructive option only opens the confirmation panel.
+        h.app.press("enter");
+        let text = h.text();
+        assert!(text.contains("Confirm key reset"));
+        assert!(text.contains("No, go back"));
+        assert_eq!(h.commands().len(), 0);
+
+        // Declining returns without a command.
+        h.app.press("enter");
+        assert!(h.text().contains("Reset key and pair again"));
+        assert_eq!(h.commands().len(), 0);
+
+        // Confirm with the explicit Yes option sends ResetContact.
+        h.app.press("enter");
+        assert!(h.text().contains("Confirm key reset"));
+        h.app.press("down");
+        h.app.press("enter");
+        let commands = h.commands();
+        assert_eq!(commands.len(), 1);
+        match &commands[0] {
+            UiCommand::ResetContact { chat_id } => assert_eq!(chat_id, "mismatch"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn chat_renders_messages_and_ctrl_c_copies_instead_of_quitting() {
+        let mut h = UiHarness::new(Lang::English, VaultView::Unlocked { persistent: false });
+        h.app.press("enter");
+        let _ = h.commands();
+        let mut chat = chat_view("chat-1", ChatPhase::Online);
+        chat.safety_code = Some("1234-5678-9ABC".into());
+        chat.messages = vec![
+            MessageView {
+                id: "m1".into(),
+                outgoing: true,
+                body: "hello".into(),
+                status: Some(DeliveryStatus::Delivered),
+            },
+            MessageView {
+                id: "m2".into(),
+                outgoing: true,
+                body: "sent".into(),
+                status: Some(DeliveryStatus::Sent),
+            },
+            MessageView {
+                id: "m3".into(),
+                outgoing: true,
+                body: "queued".into(),
+                status: Some(DeliveryStatus::Queued),
+            },
+        ];
+        h.open_newest(vec![chat.clone()]);
+        let text = h.text();
+        assert!(text.contains("P2P online"));
+        assert!(text.contains("E2EE Noise XX"));
+        assert!(text.contains("safety code: 1234-5678-9ABC"));
+        assert!(text.contains("You ✓✓: hello"));
+        assert!(text.contains("You ✓: sent"));
+        assert!(text.contains("You …: queued"));
+        assert!(text.contains("Ctrl+C — copy"));
+
+        chat.messages = vec![MessageView {
+            id: "m4".into(),
+            outgoing: false,
+            body: "hi there".into(),
+            status: None,
+        }];
+        h.send(BackendEvent::Chats(vec![chat]));
+        assert!(h.text().contains("Peer: hi there"));
+
+        // In the test app the clipboard is unavailable: Ctrl+C reports it and
+        // must not trigger the default Ctrl+C quit.
+        h.app.press("ctrl+c");
+        let text = h.text();
+        assert!(
+            text.contains("Could not copy: clipboard is unavailable."),
+            "render:\n{text}"
+        );
+        assert_eq!(
+            h.widgets.notice_text.text().trim(),
+            "Could not copy: clipboard is unavailable."
+        );
+        assert!(!h.app.is_quitting());
+    }
+
+    #[test]
+    fn copy_targets_follow_the_active_panel() {
+        let mut code = chat_view("c", ChatPhase::WaitingPeer);
+        code.code = Some("123456-word1".into());
+        assert_eq!(
+            copy_target(Panel::CodeStatus, Some(&code)),
+            Some((CopyTarget::Code, "123456-word1"))
+        );
+        let mut invite = chat_view("c", ChatPhase::WaitingPeer);
+        invite.invite = Some("gutternet://invite/v1/example".into());
+        assert_eq!(
+            copy_target(Panel::Invite, Some(&invite)),
+            Some((CopyTarget::Invite, "gutternet://invite/v1/example"))
+        );
+        assert_eq!(
+            copy_target(Panel::CodeStatus, Some(&invite)),
+            Some((CopyTarget::Invite, "gutternet://invite/v1/example"))
+        );
+        let mut sas = chat_view("c", ChatPhase::AwaitingSas);
+        sas.sas = Some("ABCD-EFGH-IJKL".into());
+        assert_eq!(
+            copy_target(Panel::Sas, Some(&sas)),
+            Some((CopyTarget::Sas, "ABCD-EFGH-IJKL"))
+        );
+        let mut online = chat_view("c", ChatPhase::Online);
+        online.safety_code = Some("1234-5678-9ABC".into());
+        assert_eq!(
+            copy_target(Panel::Chat, Some(&online)),
+            Some((CopyTarget::SessionCode, "1234-5678-9ABC"))
+        );
+        assert_eq!(
+            copy_target(Panel::Chat, Some(&chat_view("c", ChatPhase::Online))),
+            None
+        );
+        let mut closed = chat_view("c", ChatPhase::Closed);
+        closed.code = Some("123456-word1".into());
+        assert_eq!(copy_target(Panel::CodeStatus, Some(&closed)), None);
+        assert_eq!(copy_target(Panel::Welcome, Some(&online)), None);
+    }
+
+    #[test]
+    fn english_render_has_no_russian_on_any_panel() {
+        // Welcome panel (ephemeral unlocked).
+        let h = UiHarness::new(Lang::English, VaultView::Unlocked { persistent: false });
+        let text = h.text();
+        assert!(!has_cyrillic(&text), "welcome:\n{text}");
+
+        // Input panel.
+        h.app.press("down");
+        h.app.press("enter");
+        let text = h.text();
+        assert!(text.contains("Enter pairing code"));
+        assert!(!has_cyrillic(&text), "input:\n{text}");
+
+        // Vault setup and passphrase creation prompts.
+        let h = UiHarness::new(Lang::English, VaultView::Setup);
+        let text = h.text();
+        assert!(text.contains("No vault yet"));
+        assert!(!has_cyrillic(&text), "vault setup:\n{text}");
+        h.app.press("enter");
+        let text = h.text();
+        assert!(text.contains("Create vault"));
+        assert!(!has_cyrillic(&text), "vault create:\n{text}");
+        h.app.type_text("short");
+        h.app.press("enter");
+        let text = h.text();
+        assert!(text.contains("Passphrase must be at least 8 characters."));
+        assert!(!has_cyrillic(&text), "vault error:\n{text}");
+        h.app.type_text("longenough");
+        h.app.press("enter");
+        let text = h.text();
+        assert!(text.contains("Repeat the passphrase"));
+        assert!(!has_cyrillic(&text), "vault confirm:\n{text}");
+
+        // Locked vault.
+        let h = UiHarness::new(Lang::English, VaultView::Initializing);
+        h.send(BackendEvent::Vault(VaultView::Locked));
+        let text = h.text();
+        assert!(text.contains("Unlock vault"));
+        assert!(!has_cyrillic(&text), "vault locked:\n{text}");
+        h.send(BackendEvent::Vault(VaultView::Busy { exists: true }));
+        let text = h.text();
+        assert!(!has_cyrillic(&text), "vault busy:\n{text}");
+
+        // Code status panel.
+        let h = UiHarness::new(Lang::English, VaultView::Unlocked { persistent: false });
+        let mut chat = chat_view("code", ChatPhase::WaitingPeer);
+        chat.code = Some("123456-word1".into());
+        chat.status_text = "Waiting for a peer on the relay…".into();
+        h.open_newest(vec![chat]);
+        let text = h.text();
+        assert!(text.contains("Pairing code"));
+        assert!(text.contains("123456-word1"));
+        assert!(!has_cyrillic(&text), "code:\n{text}");
+
+        // Invite panel.
+        let h = UiHarness::new(Lang::English, VaultView::Unlocked { persistent: false });
+        let mut chat = chat_view("invite", ChatPhase::WaitingPeer);
+        chat.mode = ChatMode::InviteHost;
+        chat.invite = Some("gutternet://invite/v1/example".into());
+        chat.status_text = "Waiting for an invite connection…".into();
+        h.open_newest(vec![chat]);
+        let text = h.text();
+        assert!(text.contains("Invite"));
+        assert!(text.contains("gutternet://invite/v1/example"));
+        assert!(!has_cyrillic(&text), "invite:\n{text}");
+
+        // SAS panel.
+        let h = UiHarness::new(Lang::English, VaultView::Unlocked { persistent: false });
+        let mut chat = chat_view("sas", ChatPhase::AwaitingSas);
+        chat.sas = Some("ABCD-EFGH-IJKL".into());
+        chat.status_text = "Verify the safety code with your peer".into();
+        h.open_newest(vec![chat]);
+        let text = h.text();
+        assert!(text.contains("Safety code verification"));
+        assert!(!has_cyrillic(&text), "sas:\n{text}");
+
+        // Chat panel.
+        let h = UiHarness::new(Lang::English, VaultView::Unlocked { persistent: false });
+        let mut chat = chat_view("chat", ChatPhase::Online);
+        chat.safety_code = Some("1234-5678-9ABC".into());
+        chat.messages = vec![MessageView {
+            id: "m1".into(),
+            outgoing: false,
+            body: "hello".into(),
+            status: None,
+        }];
+        h.open_newest(vec![chat]);
+        let text = h.text();
+        assert!(text.contains("P2P online"));
+        assert!(text.contains("Peer: hello"));
+        assert!(!has_cyrillic(&text), "chat:\n{text}");
+
+        // Key mismatch and reset confirmation panels.
+        let h = UiHarness::new(Lang::English, VaultView::Unlocked { persistent: false });
+        let mut chat = chat_view("mismatch", ChatPhase::Offline);
+        chat.key_mismatch = true;
+        chat.status_text = "Peer key changed — connection rejected".into();
+        h.open_newest(vec![chat]);
+        let text = h.text();
+        assert!(text.contains("Peer key changed"));
+        assert!(!has_cyrillic(&text), "mismatch:\n{text}");
+        h.app.press("enter");
+        let text = h.text();
+        assert!(text.contains("Confirm key reset"));
+        assert!(!has_cyrillic(&text), "reset confirm:\n{text}");
+    }
+
+    #[test]
+    fn russian_is_the_default_ui_language() {
+        assert_eq!(Lang::default(), Lang::Russian);
+        let h = UiHarness::new(Lang::default(), VaultView::Unlocked { persistent: false });
+        let text = h.text();
+        assert!(has_cyrillic(&text));
+        assert!(text.contains("Приватный P2P-чат через Tor"));
+        assert!(text.contains("Создать код"));
+    }
+
+    #[test]
+    fn copy_notice_reports_success_and_failure_in_both_languages() {
+        assert_eq!(
+            copy_notice(Lang::English, CopyTarget::Sas, true),
+            (NoticeLevel::Info, "Copied: safety code".to_string())
+        );
+        assert_eq!(
+            copy_notice(Lang::English, CopyTarget::Code, false),
+            (
+                NoticeLevel::Error,
+                "Could not copy: clipboard is unavailable.".to_string()
+            )
+        );
+        assert_eq!(
+            copy_notice(Lang::Russian, CopyTarget::Invite, true),
+            (NoticeLevel::Info, "Скопировано: приглашение".to_string())
+        );
+        assert_eq!(
+            copy_notice(Lang::Russian, CopyTarget::SessionCode, true),
+            (
+                NoticeLevel::Info,
+                "Скопировано: код безопасности".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn headless_ctrl_c_copies_code_to_clipboard() {
+        use opentui::app::{HeadlessOptions, HeadlessWrite};
+
+        let app = App::headless(HeadlessOptions {
+            width: 80,
+            height: 24,
+            ..Default::default()
+        })
+        .expect("headless app");
+        let (cmd_tx, _cmd_rx) = unbounded_channel();
+        let (_widgets, state) = install_ui(
+            &app,
+            test_init(Lang::English, VaultView::Unlocked { persistent: false }),
+            cmd_tx,
+        );
+        state.borrow_mut().pending_open_newest = true;
+        let mut chat = chat_view("code", ChatPhase::WaitingPeer);
+        chat.code = Some("123456-word1".into());
+        chat.status_text = "Waiting for a peer on the relay…".into();
+
+        let copied = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = copied.clone();
+        app.on_headless_write(move |cx, write| {
+            if let HeadlessWrite::Clipboard(text) = write {
+                sink.lock().unwrap().push(text.clone());
+                cx.quit();
+            }
+        });
+        let proxy = app.proxy();
+        proxy
+            .send(BackendEvent::Chats(vec![chat]))
+            .expect("queue chat snapshot");
+        proxy
+            .post(|cx| {
+                cx.app().dispatch(Event::Key(
+                    KeyEvent::from_shortcut("ctrl+c").expect("ctrl+c shortcut"),
+                ));
+            })
+            .expect("queue ctrl+c");
+        app.run().expect("headless app run");
+        assert_eq!(
+            copied.lock().unwrap().as_slice(),
+            ["123456-word1"],
+            "Ctrl+C must copy the displayed pairing code"
+        );
+    }
+
+    // ---- Full-stack local-mode integration tests -------------------------
+
+    use std::net::SocketAddr;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use gt_relay::{RelayConfig, RelayServer};
+    use tokio::sync::oneshot;
+
+    use crate::net::RelayTarget;
+
+    struct LocalRelay {
+        addr: String,
+        stop: Option<oneshot::Sender<()>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl LocalRelay {
+        fn start() -> Self {
+            let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+            let (stop_tx, stop_rx) = oneshot::channel();
+            let thread = std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("relay runtime");
+                runtime.block_on(async move {
+                    let server = RelayServer::bind(
+                        SocketAddr::from(([127, 0, 0, 1], 0)),
+                        RelayConfig::default(),
+                    )
+                    .await
+                    .expect("bind local relay");
+                    let addr = server.local_addr();
+                    let run = tokio::spawn(server.run());
+                    addr_tx.send(addr).expect("send relay addr");
+                    let _ = stop_rx.await;
+                    run.abort();
+                });
+            });
+            let addr = addr_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("local relay started");
+            Self {
+                addr: addr.to_string(),
+                stop: Some(stop_tx),
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for LocalRelay {
+        fn drop(&mut self) {
+            if let Some(stop) = self.stop.take() {
+                let _ = stop.send(());
+            }
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    struct TempDataDir(PathBuf);
+
+    impl TempDataDir {
+        fn new(name: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir =
+                std::env::temp_dir().join(format!("gt-app-{name}-{}-{nanos}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &PathBuf {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDataDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn local_config(
+        data_dir: &TempDataDir,
+        relay: Option<String>,
+        ephemeral: bool,
+        history: bool,
+        lang: Lang,
+    ) -> BackendConfig {
+        BackendConfig {
+            relay: relay.map(|raw| RelayTarget::parse(&raw).unwrap()),
+            local: true,
+            tor_bin: None,
+            data_dir: data_dir.path().clone(),
+            bootstrap_timeout: Duration::from_secs(1),
+            ephemeral,
+            history,
+            lang,
+        }
+    }
+
+    struct FullApp {
+        app: TestApp,
+        state: Rc<RefCell<UiState>>,
+        backend: Option<BackendHandle>,
+    }
+
+    impl FullApp {
+        fn start(config: BackendConfig, initial_vault: VaultView) -> Self {
+            let app = TestApp::new(80, 24);
+            let init = UiInit {
+                lang: config.lang,
+                vault: initial_vault,
+                vault_path: config.data_dir.join(VAULT_FILE_NAME).display().to_string(),
+                relay: config.relay.as_ref().map(|r| r.display()),
+            };
+            let backend = BackendHandle::spawn(app.proxy(), config);
+            let (_widgets, state) = install_ui(&app, init, backend.sender());
+            let full = Self {
+                app,
+                state,
+                backend: Some(backend),
+            };
+            let _ = full.app.render();
+            full
+        }
+
+        fn wait_for(&self, timeout: Duration, condition: impl Fn(&UiState) -> bool) -> bool {
+            let state = self.state.clone();
+            self.app
+                .wait_until(timeout, move || condition(&state.borrow()))
+        }
+
+        fn render_text(&self) -> String {
+            self.app.render().text()
+        }
+
+        fn stop(&mut self) {
+            if let Some(backend) = self.backend.take() {
+                backend.shutdown();
+            }
+        }
+    }
+
+    impl Drop for FullApp {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    fn has_chat(state: &UiState, predicate: impl Fn(&ChatView) -> bool) -> bool {
+        state.chats.iter().any(predicate)
+    }
+
+    #[test]
+    fn local_code_flow_end_to_end_in_english() {
+        let relay = LocalRelay::start();
+        let dir_a = TempDataDir::new("code-a");
+        let dir_b = TempDataDir::new("code-b");
+        let config_a = local_config(&dir_a, Some(relay.addr.clone()), true, false, Lang::English);
+        let config_b = local_config(&dir_b, Some(relay.addr.clone()), true, false, Lang::English);
+        let mut a = FullApp::start(config_a, VaultView::Unlocked { persistent: false });
+        let mut b = FullApp::start(config_b, VaultView::Unlocked { persistent: false });
+
+        // A: welcome menu -> Create code (the first option is focused).
+        a.app.press("enter");
+        assert!(
+            a.wait_for(Duration::from_secs(5), |s| has_chat(s, |c| c
+                .code
+                .is_some()
+                && c.phase == ChatPhase::WaitingPeer)),
+            "A did not create a pairing code: {}",
+            a.render_text()
+        );
+        let code = a.state.borrow().chats[0]
+            .code
+            .clone()
+            .expect("pairing code");
+        let text = a.render_text();
+        let nameplate = code.split('-').next().unwrap_or(&code);
+        assert!(text.contains(nameplate), "code panel: {text}");
+        assert!(text.contains("Pairing code"), "code panel: {text}");
+        assert!(!has_cyrillic(&text), "code panel: {text}");
+
+        // B: welcome menu -> Enter code (second option).
+        b.app.press("down");
+        b.app.press("enter");
+        b.app.type_text(&code);
+        b.app.press("enter");
+
+        // Both peers derive and display the same SAS before the direct channel.
+        assert!(
+            a.wait_for(Duration::from_secs(8), |s| has_chat(s, |c| c.phase
+                == ChatPhase::AwaitingSas
+                && c.sas.is_some())),
+            "A did not reach SAS: {}",
+            a.render_text()
+        );
+        assert!(
+            b.wait_for(Duration::from_secs(8), |s| has_chat(s, |c| c.phase
+                == ChatPhase::AwaitingSas
+                && c.sas.is_some())),
+            "B did not reach SAS: {}",
+            b.render_text()
+        );
+        let sas_a = a.state.borrow().chats[0].sas.clone().unwrap();
+        let sas_b = b.state.borrow().chats[0].sas.clone().unwrap();
+        assert_eq!(sas_a, sas_b);
+        for text in [a.render_text(), b.render_text()] {
+            assert!(
+                text.contains(&sas_a),
+                "SAS panel:
+{text}"
+            );
+            assert!(
+                !has_cyrillic(&text),
+                "SAS panel:
+{text}"
+            );
+        }
+
+        // Both users confirm the matching SAS (first option is focused).
+        a.app.press("enter");
+        b.app.press("enter");
+        assert!(
+            a.wait_for(Duration::from_secs(8), |s| has_chat(s, |c| c.phase
+                == ChatPhase::Online)),
+            "A did not come online: {}",
+            a.render_text()
+        );
+        assert!(
+            b.wait_for(Duration::from_secs(8), |s| has_chat(s, |c| c.phase
+                == ChatPhase::Online)),
+            "B did not come online: {}",
+            b.render_text()
+        );
+
+        // B sends a message; A receives it and B's copy is acknowledged.
+        b.app.type_text("hello from b");
+        b.app.press("enter");
+        assert!(
+            a.wait_for(Duration::from_secs(8), |s| has_chat(s, |c| c
+                .messages
+                .iter()
+                .any(|m| !m.outgoing && m.body == "hello from b"))),
+            "A did not receive B's message: {}",
+            a.render_text()
+        );
+        assert!(
+            b.wait_for(Duration::from_secs(8), |s| has_chat(s, |c| c
+                .messages
+                .iter()
+                .any(|m| m.outgoing
+                    && m.body == "hello from b"
+                    && m.status == Some(DeliveryStatus::Delivered)))),
+            "B did not get a delivery acknowledgement: {}",
+            b.render_text()
+        );
+
+        // A replies; B receives it and A gets the acknowledgement.
+        a.app.type_text("hi back");
+        a.app.press("enter");
+        assert!(
+            b.wait_for(Duration::from_secs(8), |s| has_chat(s, |c| c
+                .messages
+                .iter()
+                .any(|m| !m.outgoing && m.body == "hi back"))),
+            "B did not receive A's reply: {}",
+            b.render_text()
+        );
+        assert!(
+            a.wait_for(Duration::from_secs(8), |s| has_chat(s, |c| c
+                .messages
+                .iter()
+                .any(|m| m.outgoing
+                    && m.body == "hi back"
+                    && m.status == Some(DeliveryStatus::Delivered)))),
+            "A did not get a delivery acknowledgement: {}",
+            a.render_text()
+        );
+
+        let text_a = a.render_text();
+        let text_b = b.render_text();
+        assert!(text_a.contains("P2P connection established") || text_a.contains("P2P online"));
+        assert!(text_a.contains("You ✓✓: hi back"), "A chat:\n{text_a}");
+        assert!(text_b.contains("Peer: hi back"), "B chat:\n{text_b}");
+        assert!(!has_cyrillic(&text_a), "A chat:\n{text_a}");
+        assert!(!has_cyrillic(&text_b), "B chat:\n{text_b}");
+
+        a.stop();
+        b.stop();
+    }
+
+    fn create_vault_and_wait(app: &FullApp, data_dir: &TempDataDir, passphrase: &str) {
+        assert!(app.wait_for(Duration::from_secs(5), |s| {
+            s.vault == VaultView::Setup && s.vault_entry == VaultEntry::None
+        }));
+        app.app.press("enter");
+        app.app.type_text(passphrase);
+        app.app.press("enter");
+        app.app.type_text(passphrase);
+        app.app.press("enter");
+        assert!(
+            app.wait_for(Duration::from_secs(20), |s| {
+                s.vault == VaultView::Unlocked { persistent: true }
+            }),
+            "vault was not created: {}",
+            app.render_text()
+        );
+        assert!(data_dir.path().join(VAULT_FILE_NAME).exists());
+    }
+
+    fn unlock_vault_and_wait(app: &FullApp, passphrase: &str) {
+        assert!(
+            app.wait_for(Duration::from_secs(5), |s| {
+                s.vault == VaultView::Locked && s.vault_entry == VaultEntry::Unlock
+            }),
+            "locked vault prompt did not appear: {}",
+            app.render_text()
+        );
+        app.app.type_text(passphrase);
+        app.app.press("enter");
+        assert!(
+            app.wait_for(Duration::from_secs(20), |s| {
+                s.vault == VaultView::Unlocked { persistent: true }
+            }),
+            "vault was not unlocked: {}",
+            app.render_text()
+        );
+    }
+
+    #[test]
+    fn local_invite_vault_history_and_restart_reconnect() {
+        let dir_a = TempDataDir::new("invite-a");
+        let dir_b = TempDataDir::new("invite-b");
+        let config_a = local_config(&dir_a, None, false, true, Lang::Russian);
+        let config_b = local_config(&dir_b, None, false, true, Lang::Russian);
+
+        let mut a = FullApp::start(config_a.clone(), VaultView::Initializing);
+        let mut b = FullApp::start(config_b.clone(), VaultView::Initializing);
+        create_vault_and_wait(&a, &dir_a, "passphrase-a");
+        create_vault_and_wait(&b, &dir_b, "passphrase-b");
+
+        // A: welcome menu -> Create invite (third option).
+        a.app.press("down");
+        a.app.press("down");
+        a.app.press("enter");
+        assert!(
+            a.wait_for(Duration::from_secs(8), |s| has_chat(s, |c| c
+                .invite
+                .is_some()
+                && c.phase == ChatPhase::WaitingPeer)),
+            "A did not publish an invite: {}",
+            a.render_text()
+        );
+        let invite = a.state.borrow().chats[0]
+            .invite
+            .clone()
+            .expect("invite URI");
+        assert!(invite.starts_with("gutternet://invite/v1/127.0.0.1:"));
+        let text = a.render_text();
+        assert!(text.contains("Приглашение"), "invite panel: {text}");
+        assert!(text.contains("Ctrl+C — копировать"), "invite panel: {text}");
+
+        // B: welcome menu -> Import invite (fourth option), paste the URI.
+        b.app.press("down");
+        b.app.press("down");
+        b.app.press("down");
+        b.app.press("enter");
+        assert!(b.render_text().contains("Импорт приглашения"));
+        b.app.type_text(&invite);
+        b.app.press("enter");
+
+        assert!(
+            a.wait_for(Duration::from_secs(8), |s| has_chat(s, |c| c.phase
+                == ChatPhase::Online)),
+            "A did not come online over the invite: {}",
+            a.render_text()
+        );
+        assert!(
+            b.wait_for(Duration::from_secs(8), |s| has_chat(s, |c| c.phase
+                == ChatPhase::Online)),
+            "B did not come online over the invite: {}",
+            b.render_text()
+        );
+
+        // B sends a message; A receives it and B gets the acknowledgement.
+        b.app.type_text("первое сообщение");
+        b.app.press("enter");
+        assert!(
+            a.wait_for(Duration::from_secs(8), |s| has_chat(s, |c| c
+                .messages
+                .iter()
+                .any(|m| !m.outgoing && m.body == "первое сообщение"))),
+            "A did not receive the first message: {}",
+            a.render_text()
+        );
+        assert!(
+            b.wait_for(Duration::from_secs(8), |s| has_chat(s, |c| c
+                .messages
+                .iter()
+                .any(|m| m.outgoing
+                    && m.body == "первое сообщение"
+                    && m.status == Some(DeliveryStatus::Delivered)))),
+            "B did not get a delivery acknowledgement: {}",
+            b.render_text()
+        );
+
+        // Stop both instances; the vaults persist contacts, pins and history.
+        a.stop();
+        b.stop();
+        drop(a);
+        drop(b);
+        assert!(dir_a.path().join(VAULT_FILE_NAME).exists());
+        assert!(dir_b.path().join(VAULT_FILE_NAME).exists());
+
+        // Restart both from the same data directories.
+        let mut a = FullApp::start(config_a, VaultView::Initializing);
+        let mut b = FullApp::start(config_b, VaultView::Initializing);
+        unlock_vault_and_wait(&a, "passphrase-a");
+        unlock_vault_and_wait(&b, "passphrase-b");
+
+        assert!(
+            a.wait_for(Duration::from_secs(12), |s| has_chat(s, |c| c.phase
+                == ChatPhase::Online)),
+            "A saved contact did not reconnect: {}",
+            a.render_text()
+        );
+        assert!(
+            b.wait_for(Duration::from_secs(12), |s| has_chat(s, |c| c.phase
+                == ChatPhase::Online)),
+            "B saved contact did not reconnect: {}",
+            b.render_text()
+        );
+
+        // Both restored chats carry the saved history.
+        {
+            let sa = a.state.borrow();
+            let chat_a = &sa.chats[0];
+            assert!(
+                chat_a
+                    .messages
+                    .iter()
+                    .any(|m| !m.outgoing && m.body == "первое сообщение"),
+                "A history was not restored: {:?}",
+                chat_a.messages
+            );
+            assert!(
+                sa.active_chat.is_none(),
+                "restored chat must wait for selection"
+            );
+        }
+        {
+            let sb = b.state.borrow();
+            let chat_b = &sb.chats[0];
+            assert!(
+                chat_b.messages.iter().any(|m| m.outgoing
+                    && m.body == "первое сообщение"
+                    && m.status == Some(DeliveryStatus::Delivered)),
+                "B history was not restored: {:?}",
+                chat_b.messages
+            );
+        }
+
+        // Open the restored chat from the sidebar on both sides.
+        for app in [&a, &b] {
+            app.app.press("ctrl+l");
+            app.app.press("enter");
+        }
+        let text_a = a.render_text();
+        let text_b = b.render_text();
+        assert!(
+            text_a.contains("Собеседник: первое сообщение"),
+            "A chat panel:
+{text_a}"
+        );
+        assert!(
+            text_b.contains("Вы ✓✓: первое сообщение"),
+            "B chat panel:
+{text_b}"
+        );
+
+        // A sends a fresh message over the reconnected saved channel.
+        a.app.type_text("после рестарта");
+        a.app.press("enter");
+        assert!(
+            b.wait_for(Duration::from_secs(8), |s| has_chat(s, |c| c
+                .messages
+                .iter()
+                .any(|m| !m.outgoing && m.body == "после рестарта"))),
+            "B did not receive the post-restart message: {}",
+            b.render_text()
+        );
+        assert!(
+            a.wait_for(Duration::from_secs(8), |s| has_chat(s, |c| c
+                .messages
+                .iter()
+                .any(|m| m.outgoing
+                    && m.body == "после рестарта"
+                    && m.status == Some(DeliveryStatus::Delivered)))),
+            "A did not get the post-restart acknowledgement: {}",
+            a.render_text()
+        );
+        assert!(b.render_text().contains("Собеседник: после рестарта"));
+
+        a.stop();
+        b.stop();
     }
 }
