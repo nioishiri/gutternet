@@ -105,3 +105,39 @@ async fn missing_tor_binary_is_a_spawn_error() {
     assert!(matches!(err, TorError::Spawn { .. }));
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn bundled_shared_libraries_are_exposed_to_tor_child() {
+    let base = unique_dir("libs");
+    let tor_dir = base.join("tor");
+    std::fs::create_dir_all(&tor_dir).unwrap();
+    std::fs::write(tor_dir.join("libevent-2.1.so.7"), b"").unwrap();
+    let env_file = base.join("env.txt");
+    let script = tor_dir.join("tor");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s' \"${{LD_LIBRARY_PATH:-}}\" > '{}'\nexit 7\n",
+            env_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut config = TorConfig::new(base.join("data"));
+    config.tor_bin = Some(script);
+    let err = SystemTor::start(config).await.unwrap_err();
+    assert!(
+        matches!(err, TorError::ProcessExited { .. }),
+        "err: {err:?}"
+    );
+
+    let got = std::fs::read_to_string(&env_file).unwrap();
+    assert_eq!(
+        got.split(':').next(),
+        Some(tor_dir.to_string_lossy().as_ref()),
+        "LD_LIBRARY_PATH was: {got}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}

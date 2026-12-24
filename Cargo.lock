@@ -673,7 +673,7 @@ dependencies = [
 
 [[package]]
 name = "gt-app"
-version = "0.1.0"
+version = "0.1.0-pre.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -696,7 +696,7 @@ dependencies = [
 
 [[package]]
 name = "gt-core"
-version = "0.1.0"
+version = "0.1.0-pre.1"
 dependencies = [
  "base64",
  "bip39",
@@ -716,7 +716,7 @@ dependencies = [
 
 [[package]]
 name = "gt-relay"
-version = "0.1.0"
+version = "0.1.0-pre.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -728,7 +728,7 @@ dependencies = [
 
 [[package]]
 name = "gt-store"
-version = "0.1.0"
+version = "0.1.0-pre.1"
 dependencies = [
  "argon2",
  "chacha20poly1305 0.10.1",
@@ -742,7 +742,7 @@ dependencies = [
 
 [[package]]
 name = "gt-tor"
-version = "0.1.0"
+version = "0.1.0-pre.1"
 dependencies = [
  "serde",
  "serde_json",

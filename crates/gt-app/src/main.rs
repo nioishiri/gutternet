@@ -34,7 +34,8 @@ struct Args {
     #[arg(long)]
     local: bool,
 
-    /// Path to the tor executable (defaults to GUTTERNET_TOR_BIN or `tor` in PATH).
+    /// Path to the tor executable (defaults to GUTTERNET_TOR_BIN, a bundled
+    /// `tor/tor` next to this binary, or `tor` in PATH).
     #[arg(long)]
     tor_bin: Option<PathBuf>,
 

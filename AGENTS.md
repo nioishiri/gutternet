@@ -7,14 +7,18 @@ when your task needs them. Do not read every document in `docs/` up front.
 
 - **GutterNet** — terminal-first, metadata-minimizing P2P messenger over Tor.
 - **Status:** pre-alpha, **unaudited**. Never describe it as secure, anonymous by
-  default, production-ready, or audited. The encrypted vault is wired into `gt-app`
-  for verified contacts, pins, keys and optional history; a single best-effort
-  public onion relay is baked in as `DEFAULT_RELAY`; the UI is Russian by default
-  with English via `--lang en` / `GUTTERNET_LANG=en`. Release packaging and
-  passphrase rekey are still missing.
+  default, production-ready, signed, reproducible, or audited. The encrypted vault
+  is wired into `gt-app` for verified contacts, pins, keys and optional history;
+  a single best-effort public onion relay is baked in as `DEFAULT_RELAY`; the UI is
+  Russian by default with English via `--lang en` / `GUTTERNET_LANG=en`.
+  Self-contained Linux x86_64 release packaging exists (workspace version
+  `0.1.0-pre.1`; first tagged pre-release intended as `v0.1.0-pre.1`, artifacts
+  unsigned and not claimed reproducible). Passphrase rekey and automated real-Tor
+  E2E in CI are still missing.
 - **Stack:** Rust (edition 2024, MSRV 1.88), official OpenTUI 0.9.19 Rust crates
-  (native Zig renderer, no JavaScript), isolated C Tor 0.4.9.x child process,
-  SPAKE2, Noise XX, XChaCha20-Poly1305, Argon2id.
+  (native Zig renderer, no JavaScript; release archives build it video-free),
+  isolated C Tor child process (system `tor` in dev; bundled unmodified Tor
+  0.4.9.18 in release archives), SPAKE2, Noise XX, XChaCha20-Poly1305, Argon2id.
 - **License:** AGPL-3.0-or-later. **Repo:** https://github.com/nioishiri/gutternet
 - **Platform priority:** Linux x86_64. UI strings are Russian by default and also
   English (`--lang en` / `GUTTERNET_LANG=en`); technical docs are English.
@@ -22,7 +26,8 @@ when your task needs them. Do not read every document in `docs/` up front.
 ## Quick commands
 
 `cargo`/`rustc` are normally in `PATH`; if not, run `source "$HOME/.cargo/env"`.
-The OpenTUI native archive is gitignored and lives in `vendor/opentui-native/`.
+The OpenTUI native archive, video-free build, Tor runtime and release staging are
+gitignored under `vendor/` and `dist/`.
 
 ```sh
 bash scripts/fetch-opentui.sh          # once: pinned OpenTUI 0.9.19 native lib (add --force to refetch)
@@ -31,6 +36,15 @@ cargo build -p gt-app -p gt-relay
 cargo test --workspace --all-targets   # ~25-30s; Argon2 vault tests in gt-store/gt-app are the slow part
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
+```
+
+Release packaging (Linux x86_64; official artifacts are built by CI on `ubuntu-24.04`):
+
+```sh
+bash scripts/fetch-tor.sh                 # pinned tor-expert-bundle 16.0.4 / Tor 0.4.9.18
+bash scripts/build-opentui-videofree.sh   # OpenTUI 0.9.19 without FFmpeg (pinned source + Zig 0.17.1)
+bash scripts/package-release.sh           # stages dist/gutternet-<version>-linux-x64 + tar.gz + SHA256SUMS
+bash scripts/verify-release.sh            # contents, checksums, versions, ldd, clean-env checks
 ```
 
 Targeted tests: `cargo test -p gt-core`, `-p gt-relay`, `-p gt-tor`, `-p gt-store`,
@@ -47,12 +61,17 @@ cargo run -p gt-app -- --local --relay 127.0.0.1:7777   # code-word mode
 cargo run -p gt-app -- --local                          # invite mode (no relay)
 ```
 
-Real Tor mode (system `tor` required; `--relay` / `GUTTERNET_RELAY` = relay
-`.onion[:port]`; default port 80): `cargo run -p gt-app -- --relay <onion> [--data-dir <dir>]`.
+Real Tor mode (`--relay` / `GUTTERNET_RELAY` = relay `.onion[:port]`; default
+port 80): `cargo run -p gt-app -- --relay <onion> [--data-dir <dir>]`. In a
+release archive the client uses bundled `<exe_dir>/tor/tor` by default; dev builds
+need system `tor` unless `--tor-bin` / `GUTTERNET_TOR_BIN` is set. Selection order:
+`TorConfig.tor_bin` > `GUTTERNET_TOR_BIN` > bundled `<exe_dir>/tor/tor` > `PATH`.
 `--ephemeral` disables the vault; `--history` opts into persisted message history
 (default off, incompatible with `--ephemeral`). The vault lives at
 `<data-dir>/vault.json.enc`; Tor state lives under the same data dir.
-Release relay: `cargo build --release -p gt-relay` (does not need OpenTUI).
+Release relay: `cargo build --release -p gt-relay` (does not need OpenTUI) or use
+the `gutternet-relay` binary from a release archive; deploying its onion service
+still uses system Tor on the host.
 
 ## Repository map
 
@@ -65,7 +84,7 @@ crates/
     pairing.rs   SPAKE2, HKDF keys, sealed PeerHello, SAS, prologue, invite_prologue
     noise.rs     Identity (X25519), Noise XX handshake, SecureChannel, ChatMessage
   gt-tor/     managed C Tor child process. Entry: src/lib.rs (SystemTor, TorStream)
-    tor.rs       spawn tor, torrc, cookie auth, bootstrap, ADD_ONION/DEL_ONION, shutdown
+    tor.rs       spawn tor, torrc incl. adjacent geoip, child-only LD_LIBRARY_PATH for bundled libs, cookie auth, bootstrap, ADD_ONION/DEL_ONION, shutdown
     control.rs   minimal Tor control-protocol client
     socks.rs     SOCKS5 ATYP=DOMAINNAME client
     onion.rs     OnionService parsing/validation
@@ -84,9 +103,14 @@ crates/
     model.rs     UiCommand, BackendEvent, ChatView, ChatPhase, DeliveryStatus, VaultView
 docs/         PROTOCOL.md, ARCHITECTURE.md, THREAT_MODEL.md, ROADMAP.md, DEPLOYMENT.md, adr/, ...
 deploy/       systemd unit + torrc snippet + relay deployment steps
-scripts/      fetch-opentui.sh
+scripts/      fetch-opentui.sh, fetch-tor.sh, build-opentui-videofree.sh,
+              package-release.sh, verify-release.sh
+licenses/     GPL-3.0.txt (shipped for Tor's GPL-mode expert-bundle binary)
+THIRD_PARTY_NOTICES.md  OpenTUI/Tor/Rust notices and Tor Corresponding Source links
+docs/releases/  release notes (v0.1.0-pre.1.md; required by release workflow)
 .cargo/       sets OPENTUI_LIB_DIR=vendor/opentui-native
-.github/      CI workflow (fmt, clippy, tests on Linux x64)
+.github/      ci.yml (fmt, clippy, tests on Linux x64); release.yml (Ubuntu 24.04
+              Linux x64 package/verify; publishes GitHub pre-release on v* tags)
 ```
 
 ## Task routing — read only what you need
@@ -100,6 +124,7 @@ scripts/      fetch-opentui.sh
 | Tor process, onion services | `crates/gt-tor/src/tor.rs`, `control.rs`, `socks.rs`, `onion.rs`; ADR 0002 | gt-app UI |
 | Vault | `crates/gt-store/src/lib.rs`, `crates/gt-app/src/storage.rs`, `docs/PROTOCOL.md` §6 | THREAT_MODEL, ADR 0003 |
 | Relay deployment | `deploy/`, `docs/DEPLOYMENT.md` | gt-core, gt-store |
+| Release packaging / workflow | `scripts/{fetch-tor,build-opentui-videofree,package-release,verify-release}.sh`, `.github/workflows/release.yml`, `THIRD_PARTY_NOTICES.md`, `licenses/`, `docs/releases/` | gt-app UI, protocol |
 | Security claims / disclosure | `docs/THREAT_MODEL.md`, `SECURITY.md`, `README.md` | Russian README only for RU text |
 | Architecture rationale | `docs/ARCHITECTURE.md`, `docs/adr/` | — |
 
@@ -159,6 +184,14 @@ instead of reading them whole. For large files, `rg` for the symbol first.
 - `--local` is dev-only, loopback TCP, **no anonymity**. Never expose it as production.
 - Do not claim "100% anonymous", "audited", "quantum-safe", or describe roadmap items
   as implemented. If behavior changes, update `PROTOCOL.md` and relevant docs in the same change.
+- Release artifacts are unsigned and not claimed reproducible; never describe them as
+  signed, reproducible, or audited. Default release mode is `OPENTUI_MODE=videofree`
+  (no FFmpeg); `OPENTUI_MODE=official` must ship `LICENSE-FFMPEG` +
+  `FFMPEG-SOURCE.md`. Release archives bundle unmodified Tor 0.4.9.18 from pinned
+  tor-expert-bundle 16.0.4; pluggable transports (`lyrebird`/`conjure-client`) are
+  not shipped or wired in. Official artifacts are built on `ubuntu-24.04` (glibc
+  2.39 baseline), not locally; `verify-release.sh` checks packaging only, not
+  security. Release workflow requires notes at `docs/releases/v<version>.md`.
 - Public onion-only relay for rendezvous; `DEFAULT_RELAY` is a single best-effort
   default onion relay (override with `--relay`/`GUTTERNET_RELAY`; no HA claim).
 
@@ -179,7 +212,15 @@ instead of reading them whole. For large files, `rg` for the symbol first.
 - Default public onion relay is deployed and baked in (`DEFAULT_RELAY`); it is a
   single in-memory instance with no HA or uptime guarantee. Code-word mode still
   works in `--local` only with a loopback relay.
-- No bundled/self-contained Tor runtime or release packaging yet; system `tor` is required.
+- Self-contained Linux x86_64 release packaging exists for `0.1.0-pre.1`: first
+  tagged pre-release intended as `v0.1.0-pre.1`, unsigned and not claimed
+  reproducible. Archives bundle unmodified Tor 0.4.9.18 (tor-expert-bundle 16.0.4,
+  with OpenSSL/libevent libs and geoip) and video-free OpenTUI 0.9.19. Release
+  clients resolve bundled `tor/tor` by default; dev builds still use system `tor`
+  (or `--tor-bin`/`GUTTERNET_TOR_BIN`). Release CI builds on Ubuntu 24.04 (glibc
+  2.39); local packaging check passed on Ubuntu 26.04 (glibc 2.43) with bundled
+  Tor starting and GEOIP parsed (bootstrap reached 10% before local ISP blocked
+  direct Tor). Pluggable transports are not shipped.
 - Tor network egress in the current dev sandbox stalls at 10% bootstrap. A manual
   two-machine real-Tor E2E run (Snowflake bridges, baked-in default relay) is recorded
   in GitHub issue #3; it is not automated in CI. Local `--local` E2E (code and invite
@@ -192,19 +233,29 @@ instead of reading them whole. For large files, `rg` for the symbol first.
   English-render no-Cyrillic checks, and full local UI+backend code-word and invite
   flows with vault/history/safety-code confirmation/restart reconnect) and
   `gt-store` has 20. CI runs fmt, clippy and the default test suite on GitHub Actions.
-- GitHub tasks: #1 relay + `DEFAULT_RELAY`, #2 vault wiring, and #6 automated tests,
-  localization and UX are implemented in tree; still open: #3 real Tor E2E automation
-  and bridges, #4 out-of-box packaging, #5 offline mailbox + ratchet.
+- GitHub tasks: #1 relay + `DEFAULT_RELAY`, #2 vault wiring, #4 out-of-box
+  packaging (self-contained Linux x86_64 release archive, first tagged pre-release
+  `v0.1.0-pre.1`), and #6 automated tests, localization and UX are implemented in
+  tree; still open: #3 real Tor E2E automation and bridges, #5 offline mailbox +
+  ratchet. Signed/reproducible builds/attestations, passphrase rekey, config file,
+  and non-linux-x64 releases remain unimplemented.
 
 ## Change checklist
 
 1. Keep changes scoped to the owning crate; update tests in that crate.
 2. Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
    and `cargo test --workspace --all-targets`. For UI/backend changes, exercise both
-   `--local` flows (code word and invite) before reporting done.
+   `--local` flows (code word and invite) before reporting done. For release/packaging
+   changes, also run `bash scripts/package-release.sh` and
+   `bash scripts/verify-release.sh` (official artifacts come from the Ubuntu 24.04
+   release workflow; keep them unsigned/not claimed reproducible).
 3. Update `docs/PROTOCOL.md` (and `THREAT_MODEL.md`/README if claims changed) when
    behavior or limits change. Keep Russian and English strings in sync in `i18n.rs`;
-   update README.md and README.ru.md together for user-facing CLI/UX changes.
+   update README.md and README.ru.md together for user-facing CLI/UX changes. Packaging
+   changes also update `THIRD_PARTY_NOTICES.md`, `licenses/`, `docs/DEPLOYMENT.md`
+   and `docs/ARCHITECTURE.md`.
 4. Do not commit or push unless the user asks. Do not edit `LICENSE` or weaken disclaimers.
 5. Environment quirk: `tor` control wants `AUTHENTICATE <HEX>` without quotes and
    `Log notice file <path>` without quotes; OpenTUI native archive must match crate version.
+   Official release artifacts use the Ubuntu 24.04 (glibc 2.39) baseline; locally built
+   `dist/` output is not the official artifact.

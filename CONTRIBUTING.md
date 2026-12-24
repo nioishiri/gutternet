@@ -1,6 +1,6 @@
 # Contributing to GutterNet
 
-GutterNet is pre-alpha, unaudited research software. The protocol and internal APIs are still changing. Core protocol, vault, relay and Tor crates exist with tests, as does the OpenTUI client; vault wiring, automated UI/E2E tests and release packaging are still being built. Contributions are welcome, but expect review to focus first on correctness, security assumptions and documentation of limits rather than on new features.
+GutterNet is pre-alpha, unaudited research software. The protocol and internal APIs are still changing. Core protocol, vault, relay and Tor crates exist with tests, as does the OpenTUI client; vault wiring, localization, local UI+backend tests and self-contained Linux x86_64 release packaging exist in pre-alpha form (first tagged pre-release `v0.1.0-pre.1`, unsigned and not claimed reproducible). Automated real-Tor E2E in CI, passphrase rekey and signed/reproducible artifacts are still missing. Contributions are welcome, but expect review to focus first on correctness, security assumptions and documentation of limits rather than on new features.
 
 By participating, you agree that your contributions are licensed under AGPL-3.0-or-later (see [`LICENSE`](LICENSE)) and that you will follow the [Code of Conduct expectations](#code-of-conduct-expectations) below.
 
@@ -16,14 +16,14 @@ By participating, you agree that your contributions are licensed under AGPL-3.0-
 Target platform: Linux x86_64 first. You need:
 
 - Rust stable >= 1.88 (edition 2024; `rust-toolchain.toml` selects `stable` with `rustfmt` and `clippy`).
-- A system `tor` binary (0.4.9.x recommended) for Tor work. `gt-tor` spawns and manages its own Tor child process; `GUTTERNET_TOR_BIN` can override the binary and `TorConfig::tor_bin` takes precedence. The release plan bundles Tor, but releases do not exist yet.
-- The pinned OpenTUI 0.9.19 native library. `.cargo/config.toml` sets `OPENTUI_LIB_DIR` to `vendor/opentui-native`; fetch it with:
+- A system `tor` binary (0.4.9.x recommended) for development Tor work. `gt-tor` spawns and manages its own Tor child process; resolution order is `TorConfig::tor_bin`, then `GUTTERNET_TOR_BIN`, then a bundled `<exe_dir>/tor/tor` if present, then `tor` from `PATH`. Release archives bundle Tor 0.4.9.18 and resolve the bundled binary by default, so release users do not need a system Tor.
+- The pinned OpenTUI 0.9.19 native library. `.cargo/config.toml` sets `OPENTUI_LIB_DIR` to `vendor/opentui-native`; fetch the official archive for development with:
 
   ```sh
   bash scripts/fetch-opentui.sh       # add --force to re-download
   ```
 
-  The script downloads `opentui-native-v0.9.19-<platform>.zip` from the OpenTUI release, supports linux-x64/linux-arm64/darwin-x64/darwin-arm64, and verifies the SHA-256 checksum for linux-x64. `vendor/opentui-native/` is gitignored; do not commit it. `curl` and `unzip` are required.
+  The script downloads `opentui-native-v0.9.19-<platform>.zip` from the OpenTUI release, supports linux-x64/linux-arm64/darwin-x64/darwin-arm64, and verifies the SHA-256 checksum for linux-x64. `vendor/opentui-native/` is gitignored; do not commit it. `curl` and `unzip` are required. Release packaging instead builds a video-free library from pinned OpenTUI 0.9.19 source with pinned Zig 0.17.1 via `scripts/build-opentui-videofree.sh` (see below); the official archive links FFmpeg and is only the `OPENTUI_MODE=official` fallback with LGPL notices.
 
 Build and run:
 
@@ -35,8 +35,8 @@ cargo run -p gt-app
 ```
 
 - The relay binary accepts `--listen` (default `127.0.0.1:7777`), `--wait-timeout-secs` (default 600) and `--max-rooms` (default 4096); check `--help`.
-- The client (`gutternet`) accepts `--relay <addr>` (or `GUTTERNET_RELAY`), `--local`, `--tor-bin <path>` (or `GUTTERNET_TOR_BIN`), `--data-dir <path>` and `--bootstrap-timeout-secs <n>`; check `cargo run -p gt-app -- --help`. `DEFAULT_RELAY` points to a single best-effort public onion relay, so code-word pairing works without extra flags; `--relay` / `GUTTERNET_RELAY` override it, and invite mode works without any relay. Without `--local` the client spawns its own system `tor` process. `--local` uses plain loopback TCP for development (no Tor, no anonymity) and requires a loopback relay for code-word pairing.
-- The client does not wire `gt-store` yet; chats and pins live in memory for the lifetime of the app.
+- The client (`gutternet`) accepts `--relay <addr>` (or `GUTTERNET_RELAY`), `--local`, `--tor-bin <path>` (or `GUTTERNET_TOR_BIN`), `--data-dir <path>`, `--bootstrap-timeout-secs <n>`, `--ephemeral`, `--history` and `--lang <ru|en>` (or `GUTTERNET_LANG`); check `cargo run -p gt-app -- --help`. `DEFAULT_RELAY` points to a single best-effort public onion relay, so code-word pairing works without extra flags; `--relay` / `GUTTERNET_RELAY` override it, and invite mode works without any relay. Without `--local` the client spawns its own Tor child process, using a bundled `<exe_dir>/tor/tor` in release archives or a system `tor` during development (or `--tor-bin` / `GUTTERNET_TOR_BIN`). `--local` uses plain loopback TCP for development (no Tor, no anonymity) and requires a loopback relay for code-word pairing.
+- The client wires `gt-store`: verified contacts, pins, per-chat keys, listener onion keys and optional message history (`--history`, default off) are persisted in `<data-dir>/vault.json.enc`; `--ephemeral` keeps everything in memory, and pairing codes, invite tokens, unfinished sessions and the in-memory outbox are never persisted.
 - Formatting/lints:
 
   ```sh
@@ -44,11 +44,28 @@ cargo run -p gt-app
   cargo clippy --workspace --all-targets -- -D warnings
   ```
 
-CI (`.github/workflows/ci.yml`) runs on Linux x64: it fetches the OpenTUI archive, then runs fmt, clippy and `cargo test --workspace --all-targets`. Keep it green. Tests that need a real `tor` binary and network access are marked `#[ignore]` and are not run in CI; run the real-Tor test explicitly when relevant:
+CI (`.github/workflows/ci.yml`) runs on Linux x64: it fetches the OpenTUI archive, then runs fmt, clippy and `cargo test --workspace --all-targets`. The release workflow (`.github/workflows/release.yml`) builds and verifies the video-free Linux x86_64 archive on `ubuntu-24.04` and publishes a GitHub pre-release on `v*` tag pushes (unsigned, not claimed reproducible). Keep both green. Tests that need a real `tor` binary and network access are marked `#[ignore]` and are not run in CI; run the real-Tor test explicitly when relevant:
 
 ```sh
 cargo test -p gt-tor --test real_tor -- --ignored
 ```
+
+Real-Tor end-to-end testing in CI is still missing; a manual two-machine run is recorded in issue #3.
+
+### Release packaging (Linux x86_64)
+
+Release archives are self-contained: they contain `gutternet`, `gutternet-relay`, a pinned Tor 0.4.9.18 runtime (from Tor Project `tor-expert-bundle` 16.0.4 with its OpenSSL/libevent libraries and `geoip`/`geoip6`), and license/notice files (`LICENSE`, `THIRD_PARTY_NOTICES.md`, `licenses/`). The archive is currently **unsigned** and no reproducible-build claim is made.
+
+From a checkout on Linux x86_64:
+
+```sh
+bash scripts/fetch-tor.sh                 # pinned Tor bundle SHA-256 verified
+bash scripts/build-opentui-videofree.sh   # pinned OpenTUI source + Zig 0.17.1, -Dvideo=false
+bash scripts/package-release.sh           # default OPENTUI_MODE=videofree
+bash scripts/verify-release.sh            # contents, checksums, versions, ldd, clean-env
+```
+
+`scripts/package-release.sh` writes `dist/gutternet-<version>-linux-x64/`, the matching `.tar.gz` and `dist/SHA256SUMS`; release notes must exist at `docs/releases/v<version>.md`. `OPENTUI_MODE=official` falls back to the official OpenTUI archive and includes `LICENSE-FFMPEG` and `FFMPEG-SOURCE.md` for its LGPL obligations. The video-free path must not embed FFmpeg or its source paths. Official release artifacts are built and verified by `.github/workflows/release.yml` on `ubuntu-24.04` (glibc 2.39 baseline), not on a newer local distribution; tag pushes `v*` publish a GitHub pre-release. `scripts/verify-release.sh` checks packaging consistency, not security.
 
 ## Style and code requirements
 
@@ -67,7 +84,7 @@ cargo test -p gt-tor --test real_tor -- --ignored
 
 Default unit tests should be fast, offline and hermetic. Tests that spawn `tor`, open real network connections, or take noticeable time must be opt-in (for example `#[ignore]` or an environment variable) and documented. See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the current test layers (protocol vectors, relay integration, vault tamper tests, Tor mock/real tests, app loopback mode).
 
-When adding protocol messages or crypto derivations, include fixed test vectors where the input is deterministic, plus negative tests (tampered frame, wrong role, oversized/truncated length, mismatched identity key, changed key rejection, wrong token). Tests must not require internet access or a real Tor binary to pass by default. `gt-app` currently has only a few unit tests (relay/invite parsing, token comparison); automated UI and loopback `--local` end-to-end tests would be a valuable contribution, and any new persistence code needs vault round-trip/tamper tests.
+When adding protocol messages or crypto derivations, include fixed test vectors where the input is deterministic, plus negative tests (tampered frame, wrong role, oversized/truncated length, mismatched identity key, changed key rejection, wrong token). Tests must not require internet access or a real Tor binary to pass by default. `gt-app` currently has 39 tests covering parsing/storage/validation, reset, local outbox/reconnect, invite safety-code gating, OpenTUI `TestApp` renders at 80x24, clipboard helpers, English-render no-Cyrillic checks and full local UI+backend code-word and invite flows. Automated two-instance real-Tor E2E in CI is still missing and would be a valuable contribution; any new persistence code needs vault round-trip/tamper tests.
 
 ## DCO and pull requests
 
@@ -95,7 +112,7 @@ PR process:
 6. Be responsive to review. Maintainers may be slow: this is a volunteer pre-alpha project with no response-time guarantee.
 7. Do not force-push over an active review without a note; a clean history is preferred but not required.
 
-Do not include generated vendor archives, `target/`, logs, secrets, or code you do not have the right to contribute under AGPL-3.0-or-later.
+Do not include generated vendor archives, `dist/`, `target/`, logs, secrets, or code you do not have the right to contribute under AGPL-3.0-or-later.
 
 ## What is not accepted
 
@@ -106,7 +123,7 @@ Do not include generated vendor archives, `target/`, logs, secrets, or code you 
 - **Logging of secrets, payloads, slots together with identities, or onion addresses**; debug dumps that include keys; error messages that echo plaintext.
 - **Breaking the relay boundary:** adding crypto crates or payload parsing to `gt-relay`, storing frames, or routing chat messages through it.
 - **Features outside the current scope** (offline mailboxes, files, groups, multi-device, PQ, bridges UI, cover traffic) without prior agreement and roadmap updates.
-- **Relicensing or license-incompatible dependencies**: contributions must be compatible with AGPL-3.0-or-later, and new native/system dependencies must have their licenses documented for release packaging (watch for LGPL/FFmpeg and Tor notices).
+- **Relicensing or license-incompatible dependencies**: contributions must be compatible with AGPL-3.0-or-later, and new native/system dependencies must have their licenses documented in `THIRD_PARTY_NOTICES.md` and `licenses/` for release packaging (watch for LGPL/FFmpeg and Tor notices).
 - **Giant unreviewable PRs or purely cosmetic rewrites** mixed with functional changes; split them.
 - **Harassment, discrimination, or personal attacks**; see below.
 

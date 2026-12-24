@@ -6,10 +6,10 @@ GutterNet is **pre-alpha and has not been independently audited**. It is not rea
 
 | Version | Supported |
 |---|---|
-| `0.1.x` (pre-alpha, `main` branch) | Best effort only. No stable release has been published; security fixes land on `main`. |
+| `0.1.x` (pre-alpha, `main` branch and `0.1.0-pre.1` pre-release) | Best effort only. The first tagged pre-release `v0.1.0-pre.1` is pre-alpha, unsigned, and provided best effort; no stable release has been published. Security fixes land on `main`. |
 | Older than `0.1.x` | No. |
 
-There are no backports and no LTS branches. Do not assume a release or commit is fixed until a GitHub Security Advisory or release note says so.
+There are no backports and no LTS branches. Release archives are unsigned and no reproducible builds or attestations are claimed. Do not assume a release or commit is fixed until a GitHub Security Advisory or release note says so.
 
 ## Reporting a vulnerability
 
@@ -49,7 +49,7 @@ In scope:
 - `gt-tor`: lifecycle isolation of the C Tor child process, torrc generation, ControlPort/SOCKS5 exposure and authentication, onion service configuration and private key handling, DataDirectory permissions and secret/state file handling.
 - `gt-store`: vault encryption, KDF parameters, nonce handling, tamper detection, secret zeroization, file permissions and atomic writes.
 - `gt-app`: the async backend and UI: SAS confirmation gate, invite token comparison, TOFU pinning and changed-key rejection, in-memory outbox handling, leaks of secrets or plaintext through UI, logs, terminal escape sequences, input handling, clipboard, error messages or unsafe OpenTUI usage.
-- Build and release packaging: shipped binaries or bundles that leak secrets, omit required notices, or ship unexpected Tor/OpenTUI artifacts.
+- Build and release packaging: shipped binaries or bundles that leak secrets, omit required notices, or ship unexpected Tor/OpenTUI artifacts (including a video-free package that embeds FFmpeg, or an official-archive package missing `LICENSE-FFMPEG`/`FFMPEG-SOURCE.md`). `scripts/verify-release.sh` checks packaging consistency only; it is not an audit or a signature.
 - Dependency misuse: a crate API used in a way that breaks its security contract.
 
 Out of scope (see [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) for the full model):

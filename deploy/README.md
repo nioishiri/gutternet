@@ -1,14 +1,16 @@
 # Deploying the public rendezvous relay
 
 These files are templates for a Linux VPS with systemd and Tor 0.4.9.x.
-See [`docs/DEPLOYMENT.md`](../docs/DEPLOYMENT.md) for the full rationale and operating notes.
+The first pre-alpha release archive (`v0.1.0-pre.1`, Linux x86_64, unsigned) includes `gutternet-relay`, but this guide still uses the host's system Tor to publish the relay onion service. See [`docs/DEPLOYMENT.md`](../docs/DEPLOYMENT.md) for the full rationale and operating notes.
 
-1. Build and install the relay binary:
+1. Install the relay binary. You can use `gutternet-relay` from a Linux x86_64 pre-alpha release archive (unsigned; verify its `SHA256SUMS`), or build from source:
 
    ```sh
    cargo build --release -p gt-relay
    sudo install -m 0755 target/release/gutternet-relay /usr/local/bin/gutternet-relay
    ```
+
+   The relay's onion service in step 4 uses the host's system Tor. Client release archives bundle Tor 0.4.9.18 for the client, not as a host Tor daemon.
 
 2. Create the unprivileged service account:
 

@@ -4,22 +4,23 @@
 
 GutterNet is a terminal peer-to-peer messenger that minimizes metadata by running over Tor. Two peers pair with a short human-readable code, run a password-authenticated key exchange through an untrusted rendezvous relay, and then talk directly over a Noise-encrypted onion-to-onion channel. There is no account, phone number, email address, or server-side inbox.
 
-The protocol is a working draft ([`docs/PROTOCOL.md`](docs/PROTOCOL.md)). The client and core crates exist, with tests for the protocol, relay, vault and Tor layers, and the encrypted local vault is wired into the client for verified contacts, pins, keys and optional history. Nothing has been released, no external audit has happened, and the only default public relay is a single best-effort pre-alpha onion service. Anything marked *planned* is not implemented yet. Do not treat this as production software, and do not rely on it for anonymity.
+The protocol is a working draft ([`docs/PROTOCOL.md`](docs/PROTOCOL.md)). The client and core crates exist, with tests for the protocol, relay, vault and Tor layers, and the encrypted local vault is wired into the client for verified contacts, pins, keys and optional history. The first tagged pre-release, `v0.1.0-pre.1`, packages the client for Linux x86_64 with a pinned Tor runtime; no external audit has happened, and the only default public relay is a single best-effort pre-alpha onion service. Anything marked *planned* is not implemented yet. Do not treat this as production software, and do not rely on it for anonymity.
 
 ## Current status
 
-- **Pre-alpha, no releases, no external security audit.** The wire format, on-disk format and CLI may change without notice.
+- **Pre-alpha, no stable release, no external security audit.** Pre-release archives are unsigned; the wire format, on-disk format and CLI may change without notice.
+- **Pre-release archive (Linux x86_64, v0.1.0-pre.1):** self-contained `gutternet` + `gutternet-relay` archive with a pinned, unmodified Tor 0.4.9.18 runtime, OpenTUI 0.9.19 built from source without video/FFmpeg, and third-party notices. See [`docs/releases/v0.1.0-pre.1.md`](docs/releases/v0.1.0-pre.1.md).
 - **Implemented and tested:** `gt-core` (pairing codes, framing, SPAKE2, sealed hello, SAS, Noise XX channel, invites), `gt-relay` (relay server/client), `gt-store` (encrypted vault container and unlocked session API), `gt-tor` (isolated C Tor child process, SOCKS5, v3 onion services via Tor's ControlPort), and `gt-app` (OpenTUI frontend, async backend, CLI, encrypted vault integration with persistent verified contacts/pins/keys, optional history, saved-contact reconnect).
 - **Default rendezvous relay:** a single best-effort public onion relay is baked in as `DEFAULT_RELAY` for code-word pairing; `--relay` and `GUTTERNET_RELAY` override it, and invite mode needs no relay. There is no high availability and no public uptime guarantee.
 - **UI language and UX:** Russian by default, English with `--lang en` or `GUTTERNET_LANG=en`; `gt-app` UI strings live in `crates/gt-app/src/i18n.rs`. The layout is tested at 80x24, and Ctrl+C copies the displayed pairing code, invite link, SAS or invite safety code on the corresponding panels (Ctrl+Q still quits).
-- **Not yet shipped:** bundled Tor runtime in releases, a video-free OpenTUI native build, and automated real-Tor end-to-end tests in CI (a manual two-machine real-Tor run is recorded in issue #3).
+- **Not yet shipped:** automated real-Tor end-to-end tests in CI (a manual two-machine real-Tor run is recorded in issue #3), a bridges UI, and signed/reproducible release artifacts or attestations.
 - **Design target for v1:** 1:1 text chat, both peers online, Linux x86_64 first.
 - **Planned, not in v1:** offline delivery / store-and-forward mailboxes, file transfer, group chats, multi-device support, post-quantum hybrids, Tor client authorization for chat onion services, bridges UI, cover traffic.
 - The code-word flow uses SPAKE2 and a manually compared SAS; the invite flow skips SPAKE2 and relies on a secret onion address plus a one-time token. See [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) for the boundaries.
 
 ## Key properties
 
-- **Tor-only transport.** Each client runs an isolated C Tor child process with its own DataDirectory, loopback SOCKS5 and cookie-authenticated ControlPort. Chat onion services are per-chat v3 services created with `ADD_ONION` and mapped to a loopback listener; once a listener's contact is verified, its onion key is stored in the encrypted vault so the same address can be republished after restart. A system `tor` can be used during development (`GUTTERNET_TOR_BIN` overrides the binary); bundling Tor in releases is planned.
+- **Tor-only transport.** Each client runs an isolated C Tor child process with its own DataDirectory, loopback SOCKS5 and cookie-authenticated ControlPort. Chat onion services are per-chat v3 services created with `ADD_ONION` and mapped to a loopback listener; once a listener's contact is verified, its onion key is stored in the encrypted vault so the same address can be republished after restart. Release archives bundle a pinned, unmodified Tor 0.4.9.18 runtime (with its OpenSSL/libevent libraries and `geoip`/`geoip6` files) and use it by default; development can still use a system `tor` via `--tor-bin` or `GUTTERNET_TOR_BIN`. Tor security updates require a new GutterNet release.
 - **Untrusted rendezvous.** The relay only matches two clients on a 6-digit slot and forwards opaque frames while pairing happens. It has no crypto dependencies and never handles chat messages.
 - **Pairing code `NNNNNN-word1-word2-...-word8`.** The 6-digit nameplate is the public relay slot. The eight BIP39 English words are an 88-bit secret used as the SPAKE2 (RFC 9382) password and are never sent to the relay.
 - **Encrypted hello.** After PAKE, each side sends its X25519 identity key and onion address in an XChaCha20-Poly1305 sealed hello. The relay is no longer needed afterward.
@@ -102,10 +103,26 @@ docs/
   ARCHITECTURE.md   components, flows, trust boundaries, packaging, testing
   ROADMAP.md        MVP, Next, Later
   DEPLOYMENT.md     draft relay deployment guide
+  releases/         release notes for tagged pre-releases
   adr/              architecture decision records (0001-0003)
-scripts/      fetch-opentui.sh (downloads the pinned OpenTUI 0.9.19 native archive)
-.github/      CI workflow (fmt, clippy, tests on Linux x64)
+scripts/      fetch-opentui.sh, fetch-tor.sh, build-opentui-videofree.sh,
+              package-release.sh, verify-release.sh
+licenses/     tracked third-party license texts needed by release archives (GPL-3.0)
+.github/      CI workflow (fmt, clippy, tests) and release workflow (tag/manual)
 ```
+
+## Release archive (Linux x86_64)
+
+The first pre-alpha pre-release is `v0.1.0-pre.1` (unsigned, unaudited):
+
+```sh
+tar -xzf gutternet-0.1.0-pre.1-linux-x64.tar.gz
+cd gutternet-0.1.0-pre.1-linux-x64
+sha256sum -c SHA256SUMS
+./gutternet --ephemeral
+```
+
+The archive contains `gutternet`, `gutternet-relay`, the pinned Tor runtime under `tor/`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `licenses/` and documentation. It needs no Rust toolchain, Bun or system Tor — only Linux x86_64 with a modern glibc and zlib runtime (built on Ubuntu 24.04). Tor selection order is `--tor-bin`, then `GUTTERNET_TOR_BIN`, then the bundled `tor/tor` next to the executable, then `tor` from `PATH`. See [`docs/releases/v0.1.0-pre.1.md`](docs/releases/v0.1.0-pre.1.md) for details and limits.
 
 ## Getting started (development)
 
@@ -120,6 +137,15 @@ cargo check --workspace
 
 `.cargo/config.toml` points `OPENTUI_LIB_DIR` at `vendor/opentui-native`. `scripts/fetch-opentui.sh` downloads the official OpenTUI 0.9.19 archive for your platform and verifies the SHA-256 checksum for `linux-x64`; pass `--force` to re-download. The directory is gitignored.
 
+Release packaging helpers (used by `.github/workflows/release.yml`, runnable on an Ubuntu 24.04 host):
+
+```sh
+OPENTUI_MODE=videofree bash scripts/package-release.sh   # fetch Tor, build video-free OpenTUI, build & stage archive
+bash scripts/verify-release.sh                            # checks contents, checksums, versions, deps, clean-env smoke
+```
+
+`scripts/fetch-tor.sh` downloads the pinned official Tor Project `tor-expert-bundle` 16.0.4 (Tor 0.4.9.18) and verifies its SHA-256; `scripts/build-opentui-videofree.sh` builds OpenTUI 0.9.19 from source with `-Dvideo=false` (Zig 0.17.1 pinned). `OPENTUI_MODE=official` falls back to the official OpenTUI archive and ships FFmpeg LGPL notices instead. The release workflow builds on Ubuntu 24.04 and publishes a GitHub pre-release only on `v*` tags.
+
 Run the binaries during development:
 
 ```sh
@@ -128,7 +154,7 @@ cargo run -p gt-app
 ```
 
 - `gt-relay` produces `gutternet-relay`. It supports `--listen`, `--wait-timeout-secs` (default 600) and `--max-rooms` (default 4096); see `--help`.
-- `gt-app` produces `gutternet`. Without `--local` it starts an isolated Tor child process and needs a reachable system `tor` (or `--tor-bin` / `GUTTERNET_TOR_BIN`). Options: `--relay <addr>` (otherwise `GUTTERNET_RELAY`, otherwise the built-in `DEFAULT_RELAY` public onion relay), `--data-dir <path>` (otherwise `$XDG_DATA_HOME/gutternet` or `~/.local/share/gutternet`; holds Tor state and `vault.json.enc`), `--bootstrap-timeout-secs <n>` (default 180), `--ephemeral` (do not read or write the vault; all chats/pins/history stay in memory), `--history` (persist message history in the vault; off by default, cannot be combined with `--ephemeral`), `--lang <ru|en>` (otherwise `GUTTERNET_LANG`, default `ru`), and `--local`. Run `cargo run -p gt-app -- --help` for the exact list.
+- `gt-app` produces `gutternet`. Without `--local` it starts an isolated Tor child process and selects the Tor binary as `--tor-bin`, then `GUTTERNET_TOR_BIN`, then a bundled `tor/tor` next to the executable when present, then a system `tor` on `PATH`. Options: `--relay <addr>` (otherwise `GUTTERNET_RELAY`, otherwise the built-in `DEFAULT_RELAY` public onion relay), `--data-dir <path>` (otherwise `$XDG_DATA_HOME/gutternet` or `~/.local/share/gutternet`; holds Tor state and `vault.json.enc`), `--bootstrap-timeout-secs <n>` (default 180), `--ephemeral` (do not read or write the vault; all chats/pins/history stay in memory), `--history` (persist message history in the vault; off by default, cannot be combined with `--ephemeral`), `--lang <ru|en>` (otherwise `GUTTERNET_LANG`, default `ru`), and `--local`. Run `cargo run -p gt-app -- --help` for the exact list.
 - On first run without a vault, the UI offers "Создать хранилище" (passphrase entered twice, minimum 8 characters) or "Продолжить без сохранения" (ephemeral); later runs ask for the passphrase with masked input. `--ephemeral` skips the vault prompts and shows an ephemeral-mode notice.
 - `--local` is a development mode that uses plain loopback TCP instead of Tor and provides no anonymity. It works for invite chats without a relay, or with a loopback relay for code-word mode (`cargo run -p gt-relay -- --listen 127.0.0.1:7777`, then `cargo run -p gt-app -- --local --relay 127.0.0.1:7777`).
 - Without a relay address, code-word pairing is unavailable in the UI; invite mode still works.
@@ -142,7 +168,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-The real-Tor test is marked ignored because it needs a `tor` binary and Tor network access (`cargo test -p gt-tor --test real_tor -- --ignored`). The CI workflow runs fmt, clippy and the default test suite; `gt-app` has 39 tests: parsing/storage/reset unit tests, OpenTUI `TestApp` render tests at 80x24 (welcome, vault setup/unlock, input, code/invite, SAS, invite safety code, two-step key-mismatch reset, chat rendering, delivery markers), clipboard copy helpers including a headless clipboard write, an English-render check with no Cyrillic, task-level offline outbox/reconnect tests and invite safety-code gating, and full-stack local UI+backend flows for code-word pairing and invite pairing (the invite tests cover vault creation/unlock, optional history, safety-code confirmation and rejection, restart reconnect and a new message after reconnect); `gt-store` has 20. A manual two-machine real-Tor run is recorded in issue #3, but real-Tor E2E remains manual and is not automated in CI.
+The real-Tor test is marked ignored because it needs a `tor` binary and Tor network access (`cargo test -p gt-tor --test real_tor -- --ignored`). The CI workflow runs fmt, clippy and the default test suite; `gt-app` has 39 tests: parsing/storage/reset unit tests, OpenTUI `TestApp` render tests at 80x24 (welcome, vault setup/unlock, input, code/invite, SAS, invite safety code, two-step key-mismatch reset, chat rendering, delivery markers), clipboard copy helpers including a headless clipboard write, an English-render check with no Cyrillic, task-level offline outbox/reconnect tests and invite safety-code gating, and full-stack local UI+backend flows for code-word pairing and invite pairing (the invite tests cover vault creation/unlock, optional history, safety-code confirmation and rejection, restart reconnect and a new message after reconnect); `gt-store` has 20, and `gt-tor` covers bundled Tor resolution, geoip torrc lines and child library path. Release archives are built and verified by `scripts/package-release.sh` + `scripts/verify-release.sh` in `.github/workflows/release.yml` (Linux x64, Ubuntu 24.04). A manual two-machine real-Tor run is recorded in issue #3, but real-Tor E2E remains manual and is not automated in CI.
 
 ## Documentation
 
@@ -151,6 +177,8 @@ The real-Tor test is marked ignored because it needs a `tor` binary and Tor netw
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — crates, data flows, trust boundaries, packaging plans.
 - [`docs/ROADMAP.md`](docs/ROADMAP.md) — current MVP scope and later work.
 - [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) — running a public rendezvous relay.
+- [`docs/releases/`](docs/releases/) — release notes for tagged pre-releases.
+- [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) — bundled OpenTUI and Tor notices.
 - [`docs/adr/`](docs/adr/) — accepted design decisions (OpenTUI, Tor backend, crypto stack).
 - [`AGENTS.md`](AGENTS.md) — compact repository map, invariants and reading guide for AI agents and new contributors.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — build, style, tests, DCO and review process.
@@ -162,7 +190,7 @@ Please do not open public issues for vulnerabilities; follow [`SECURITY.md`](SEC
 
 ## License
 
-GutterNet is licensed under the GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later). See [`LICENSE`](LICENSE). Bundled or linked third-party components (OpenTUI native libraries, Tor runtime, and their dependencies) keep their own licenses and notices; release packaging must ship them.
+GutterNet is licensed under the GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later). See [`LICENSE`](LICENSE). Bundled or linked third-party components (OpenTUI native libraries, Tor runtime, and their dependencies) keep their own licenses and notices; release archives ship them (see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md), `licenses/` in the archive, and `licenses/GPL-3.0.txt` for the GPL-mode Tor binary).
 
 ## Lineage
 

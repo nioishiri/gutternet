@@ -1,5 +1,9 @@
 /target
 /vendor/opentui-native/
+/vendor/opentui-native-videofree/
+/vendor/opentui-build/
+/vendor/tor-native/
+/vendor/tor-download/
 *.log
 *.tmp
 .DS_Store

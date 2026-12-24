@@ -72,8 +72,14 @@ impl SystemTor {
         let tor_bin = resolve_tor_bin(&config);
         let paths = prepare_paths(&config).await?;
         let (socks_port, control_port) = pick_free_ports()?;
-        let torrc_contents =
-            build_torrc(&paths, socks_port, control_port, &config.extra_torrc_lines)?;
+        let geoip_lines = bundled_geoip_lines(&tor_bin)?;
+        let torrc_contents = build_torrc(
+            &paths,
+            socks_port,
+            control_port,
+            &geoip_lines,
+            &config.extra_torrc_lines,
+        )?;
         write_private_file(&paths.torrc, torrc_contents.as_bytes()).await?;
 
         // Truncate the stderr capture file and obtain a handle for the child.
@@ -94,6 +100,7 @@ impl SystemTor {
             .stdout(Stdio::null())
             .stderr(Stdio::from(stderr_file))
             .kill_on_drop(true);
+        configure_bundled_library_path(&mut command, &tor_bin);
 
         let mut child = command.spawn().map_err(|source| TorError::Spawn {
             bin: tor_bin.clone(),
@@ -358,11 +365,29 @@ async fn prepare_paths(config: &TorConfig) -> Result<TorPaths> {
     })
 }
 
+/// Builds torrc lines for `geoip`/`geoip6` files shipped next to a bundled
+/// Tor executable, so a relocatable runtime does not depend on compiled-in
+/// system paths.
+fn bundled_geoip_lines(tor_bin: &Path) -> Result<Vec<String>> {
+    let Some(dir) = tor_bin.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let mut lines = Vec::new();
+    for (file, directive) in [("geoip", "GeoIPFile"), ("geoip6", "GeoIPv6File")] {
+        let path = dir.join(file);
+        if path.is_file() {
+            lines.push(format!("{directive} {}", torrc_quote(&path)?));
+        }
+    }
+    Ok(lines)
+}
+
 /// Builds the torrc contents for an isolated instance.
 fn build_torrc(
     paths: &TorPaths,
     socks_port: u16,
     control_port: u16,
+    geoip_lines: &[String],
     extra_lines: &[String],
 ) -> Result<String> {
     let data_dir = torrc_quote(&paths.data_dir)?;
@@ -381,6 +406,7 @@ fn build_torrc(
         "ClientUseIPv4 1".to_string(),
         "ClientUseIPv6 0".to_string(),
     ];
+    lines.extend(geoip_lines.iter().cloned());
 
     for line in extra_lines {
         let trimmed = line.trim();
@@ -517,6 +543,41 @@ fn tail_of_file(path: &Path, max_lines: usize) -> Option<String> {
     Some(lines.join("\n"))
 }
 
+/// Returns the directory next to the Tor binary when it ships its own shared
+/// libraries (as the bundled tor-expert-bundle runtime does).
+#[cfg(target_os = "linux")]
+fn bundled_library_dir(tor_bin: &Path) -> Option<PathBuf> {
+    let dir = tor_bin.parent().filter(|p| !p.as_os_str().is_empty())?;
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("lib") && name.contains(".so") {
+            return Some(dir.to_path_buf());
+        }
+    }
+    None
+}
+
+/// Makes the Tor child load shared libraries shipped next to it without
+/// modifying the unmodified Tor binary or relying on system library paths.
+#[cfg(target_os = "linux")]
+fn configure_bundled_library_path(command: &mut Command, tor_bin: &Path) {
+    let Some(lib_dir) = bundled_library_dir(tor_bin) else {
+        return;
+    };
+    let mut paths = vec![lib_dir];
+    if let Some(existing) = std::env::var_os("LD_LIBRARY_PATH") {
+        paths.extend(std::env::split_paths(&existing));
+    }
+    if let Ok(joined) = std::env::join_paths(paths) {
+        command.env("LD_LIBRARY_PATH", joined);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn configure_bundled_library_path(_command: &mut Command, _tor_bin: &Path) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -540,6 +601,7 @@ mod tests {
             &paths,
             1111,
             2222,
+            &[],
             &[
                 "UseBridges 1".to_string(),
                 "Bridge obfs4 127.0.0.1:1234".to_string(),
@@ -575,6 +637,7 @@ mod tests {
             &paths,
             1111,
             2222,
+            &[],
             &["UseBridges 1\nBridge bad".to_string()],
         )
         .unwrap_err();
@@ -586,6 +649,61 @@ mod tests {
         let q = torrc_quote(Path::new("/tmp/a\\b")).unwrap();
         assert_eq!(q, "\"/tmp/a\\\\b\"");
         assert!(torrc_quote(Path::new("/tmp/a\"b")).is_err());
+    }
+
+    #[test]
+    fn bundled_geoip_files_add_torrc_directives() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("gt-tor-geoip-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tor_bin = dir.join("tor");
+        std::fs::write(&tor_bin, b"").unwrap();
+        std::fs::write(dir.join("geoip"), b"").unwrap();
+        std::fs::write(dir.join("geoip6"), b"").unwrap();
+
+        let geoip = bundled_geoip_lines(&tor_bin).unwrap();
+        assert_eq!(
+            geoip,
+            vec![
+                format!("GeoIPFile \"{}\"", dir.join("geoip").display()),
+                format!("GeoIPv6File \"{}\"", dir.join("geoip6").display()),
+            ]
+        );
+        let rc = build_torrc(&sample_paths(), 1111, 2222, &geoip, &[]).unwrap();
+        assert!(rc.contains(&format!("GeoIPFile \"{}\"", dir.join("geoip").display())));
+        assert!(rc.contains(&format!("GeoIPv6File \"{}\"", dir.join("geoip6").display())));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn geoip_absent_or_plain_tor_has_no_directives() {
+        let geoip = bundled_geoip_lines(Path::new("tor")).unwrap();
+        assert!(geoip.is_empty());
+        let geoip = bundled_geoip_lines(Path::new("/nonexistent-dir/tor")).unwrap();
+        assert!(geoip.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn detects_shared_libraries_next_to_tor() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("gt-tor-libs-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tor_bin = dir.join("tor");
+        std::fs::write(&tor_bin, b"").unwrap();
+        assert_eq!(bundled_library_dir(&tor_bin), None);
+
+        std::fs::write(dir.join("libevent-2.1.so.7"), b"").unwrap();
+        assert_eq!(bundled_library_dir(&tor_bin), Some(dir.clone()));
+        assert_eq!(bundled_library_dir(Path::new("tor")), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

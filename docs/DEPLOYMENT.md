@@ -10,8 +10,8 @@ The relay is untrusted by design: it matches two clients under a 6-digit slot an
 - 512 MB RAM is sufficient for the intended workload; the relay keeps rooms in memory only (8192-byte frames, 4096 rooms, 600-second wait timeout by default).
 - Outbound TCP connectivity so Tor can build circuits to the Tor network. No inbound port needs to be exposed; a public IPv4/IPv6 address is not required for the onion service itself, though most VPS hosts have one for administration.
 - `systemd` (or equivalent process supervision).
-- Rust stable >= 1.88 to build from source, or a trusted release binary when releases exist.
-- Tor 0.4.9.x (or the distribution's current supported Tor) installed on the host.
+- Rust stable >= 1.88 to build the relay from source, or the `gutternet-relay` binary from a pre-alpha Linux x86_64 release archive (first tagged pre-release `v0.1.0-pre.1`, unsigned).
+- Tor 0.4.9.x (or the distribution's current supported Tor) installed on the host to publish the relay's onion service. Release archives bundle Tor 0.4.9.18 for the client, not as a host Tor daemon; this guide uses the host's system Tor.
 - Accurate system time (NTP).
 - Minimal disk; logs and Tor state only.
 
@@ -19,12 +19,14 @@ No domain name, TLS certificate, or public listening port for the relay is neede
 
 ## 2. Build or install the relay
 
-The relay does not use OpenTUI, so building only `gt-relay` does not require the OpenTUI native archive. From a checkout:
+The relay does not use OpenTUI, so building only `gt-relay` does not require the OpenTUI native archive. Client release archives for Linux x86_64 (pre-alpha, unsigned) include `gutternet-relay`; you can install that binary after verifying `SHA256SUMS`, or build from a checkout:
 
 ```sh
 cargo build --release -p gt-relay
 sudo install -m 0755 target/release/gutternet-relay /usr/local/bin/gutternet-relay
 ```
+
+The client release archive also bundles an unmodified Tor 0.4.9.18 runtime (`tor/`) that the client uses by default; the relay's onion service in section 3 still uses the host's system Tor.
 
 Create a dedicated unprivileged service account:
 
@@ -144,7 +146,7 @@ For local development, run `cargo run -p gt-relay -- --listen 127.0.0.1:7777` an
 cargo run -p gt-app -- --local --relay 127.0.0.1:7777
 ```
 
-`--local` uses plain loopback TCP, provides no anonymity, and only accepts a loopback relay address for code-word pairing (it is not for production). Invite mode works in `--local` without a relay. Check the full option list with `cargo run -p gt-app -- --help` (`--tor-bin`, `--data-dir`, `--bootstrap-timeout-secs` are also available).
+`--local` uses plain loopback TCP, provides no anonymity, and only accepts a loopback relay address for code-word pairing (it is not for production). Invite mode works in `--local` without a relay. Check the full option list with `cargo run -p gt-app -- --help` (`--tor-bin`, `--data-dir`, `--bootstrap-timeout-secs`, `--ephemeral`, `--history`, `--lang` are also available). The client in a release archive resolves its bundled `tor/tor` by default; a development build uses a system `tor` or `--tor-bin`/`GUTTERNET_TOR_BIN`.
 
 ## 6. Operating notes
 
@@ -153,9 +155,9 @@ cargo run -p gt-app -- --local --relay 127.0.0.1:7777
 - **Onion address continuity:** the `.onion` hostname you configure in clients is derived from keys in `HiddenServiceDir` (Tor's own hidden service, separate from the client's ephemeral chat services). Back that directory up if you want to keep the same address after a rebuild; treat the backup as sensitive (it contains the onion service private keys) and protect it offline. Deleting the directory rotates the address and requires clients to update their configuration.
 - **Limits:** the relay enforces 8192-byte frames (including empty-frame rejection), one waiter per slot, the waiting-room cap (`--max-rooms`, default 4096), and waiting expiry (`--wait-timeout-secs`, default 600). There is no separate idle-timeout option or persistence layer. Verify these and monitor memory; a misbehaving relay that accepts unbounded frames or rooms can be exhausted on a small VPS.
 - **No high availability:** a single relay is a single point of failure and a single observation point for slot metadata. Running several relays is a roadmap item; protocol v1 does not define multi-relay operation.
-- **Tor updates:** keep Tor and the OS patched. The relay itself has no long-term secrets, but Tor's onion service keys are on the host.
+- **Tor updates:** keep Tor and the OS patched. The relay itself has no long-term secrets, but Tor's onion service keys are on the host. The client release archive pins Tor 0.4.9.18; Tor security updates for clients require a new pre-alpha release.
 - **Abuse and legal:** the relay forwards opaque encrypted frames only and stores nothing, so it cannot moderate content. It still observes slot numbers, connection timing and frame sizes (see [`THREAT_MODEL.md`](THREAT_MODEL.md)). Follow applicable law and publish your own logging/retention policy if you operate a public instance.
 
 ## 7. License note for operators
 
-GutterNet is licensed under AGPL-3.0-or-later. If you run an unmodified release binary and link to the project's source, you are in the normal case. If you modify the relay and make it available to users over a network, section 13 of the AGPL requires that those users be offered the corresponding source. See [`LICENSE`](../LICENSE).
+GutterNet is licensed under AGPL-3.0-or-later. If you run an unmodified release binary and link to the project's source, you are in the normal case. If you modify the relay and make it available to users over a network, section 13 of the AGPL requires that those users be offered the corresponding source. See [`LICENSE`](../LICENSE). Release archives carry the project `LICENSE`, `THIRD_PARTY_NOTICES.md`, and third-party notices under `licenses/`.

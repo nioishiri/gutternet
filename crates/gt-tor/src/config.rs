@@ -1,6 +1,7 @@
 //! Configuration for the isolated Tor process.
 
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Default bootstrap timeout (seconds).
@@ -12,7 +13,8 @@ pub struct TorConfig {
     /// Optional explicit path to the `tor` binary.
     ///
     /// Resolution order: this field, then the `GUTTERNET_TOR_BIN` environment
-    /// variable (if non-empty), then `tor` from `PATH`.
+    /// variable (if non-empty), then a bundled `tor/tor` next to the running
+    /// executable (as shipped in release archives), then `tor` from `PATH`.
     pub tor_bin: Option<PathBuf>,
     /// Directory where `tor/` (state, logs, torrc, cookie) will be created with
     /// mode `0700` on Unix.
@@ -55,11 +57,105 @@ fn default_data_dir() -> PathBuf {
 
 /// Resolves the Tor binary to execute.
 pub(crate) fn resolve_tor_bin(config: &TorConfig) -> PathBuf {
+    let env_bin = std::env::var_os("GUTTERNET_TOR_BIN").filter(|v| !v.is_empty());
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    resolve_tor_bin_with(config, env_bin, exe_dir.as_deref())
+}
+
+/// Resolves the Tor binary using explicit inputs so the resolution order can
+/// be tested without touching the environment or the test executable's path.
+pub(crate) fn resolve_tor_bin_with(
+    config: &TorConfig,
+    env_bin: Option<OsString>,
+    exe_dir: Option<&Path>,
+) -> PathBuf {
     if let Some(bin) = &config.tor_bin {
         return bin.clone();
     }
-    if let Some(bin) = std::env::var_os("GUTTERNET_TOR_BIN").filter(|v| !v.is_empty()) {
+    if let Some(bin) = env_bin {
         return PathBuf::from(bin);
     }
+    if let Some(dir) = exe_dir {
+        let bundled = dir.join("tor").join("tor");
+        if bundled.is_file() {
+            return bundled;
+        }
+    }
     PathBuf::from("tor")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("gt-tor-config-{tag}-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn config() -> TorConfig {
+        TorConfig::new("/tmp/gt-config-data")
+    }
+
+    #[test]
+    fn explicit_config_wins_over_env_and_bundled() {
+        let dir = temp_dir("explicit");
+        let bundled = dir.join("tor").join("tor");
+        std::fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+        std::fs::write(&bundled, b"").unwrap();
+
+        let mut cfg = config();
+        cfg.tor_bin = Some(PathBuf::from("/custom/tor"));
+        let got = resolve_tor_bin_with(&cfg, Some(OsString::from("/env/tor")), Some(dir.as_path()));
+        assert_eq!(got, PathBuf::from("/custom/tor"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn env_wins_over_bundled() {
+        let dir = temp_dir("env");
+        let bundled = dir.join("tor").join("tor");
+        std::fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+        std::fs::write(&bundled, b"").unwrap();
+
+        let got = resolve_tor_bin_with(
+            &config(),
+            Some(OsString::from("/env/tor")),
+            Some(dir.as_path()),
+        );
+        assert_eq!(got, PathBuf::from("/env/tor"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundled_tor_next_to_exe_is_used_by_default() {
+        let dir = temp_dir("bundled");
+        let bundled = dir.join("tor").join("tor");
+        std::fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+        std::fs::write(&bundled, b"").unwrap();
+
+        let got = resolve_tor_bin_with(&config(), None, Some(dir.as_path()));
+        assert_eq!(got, bundled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn falls_back_to_path_tor_without_bundle() {
+        let dir = temp_dir("fallback");
+        let got = resolve_tor_bin_with(&config(), None, Some(dir.as_path()));
+        assert_eq!(got, PathBuf::from("tor"));
+        assert_eq!(
+            resolve_tor_bin_with(&config(), None, None),
+            PathBuf::from("tor")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
