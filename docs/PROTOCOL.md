@@ -134,3 +134,5 @@ After the first successful Noise XX handshake and pin check in code-word mode, o
 ## 7. Explicit non-goals for v1
 
 Offline store-and-forward mailbox, groups, multi-device, files, post-quantum hybrid handshakes, Tor client authorization, bridges UI, cover traffic.
+
+Bridge/pluggable-transport configuration (CLI/config files with bundled `lyrebird`, see [`adr/0004-bridges-pluggable-transports.md`](adr/0004-bridges-pluggable-transports.md)) is local Tor transport configuration, not a wire-protocol feature; it does not change the messages or limits in this draft.

@@ -11,7 +11,7 @@ The relay is untrusted by design: it matches two clients under a 6-digit slot an
 - Outbound TCP connectivity so Tor can build circuits to the Tor network. No inbound port needs to be exposed; a public IPv4/IPv6 address is not required for the onion service itself, though most VPS hosts have one for administration.
 - `systemd` (or equivalent process supervision).
 - Rust stable >= 1.88 to build the relay from source, or the `gutternet-relay` binary from a pre-alpha Linux x86_64 release archive (first tagged pre-release `v0.1.0-pre.1`, unsigned).
-- Tor 0.4.9.x (or the distribution's current supported Tor) installed on the host to publish the relay's onion service. Release archives bundle Tor 0.4.9.18 for the client, not as a host Tor daemon; this guide uses the host's system Tor.
+- Tor 0.4.9.x (or the distribution's current supported Tor) installed on the host to publish the relay's onion service. Release archives bundle Tor 0.4.9.18 and `lyrebird` 0.10.0 for the client (bridges/pluggable transports), not as a host Tor daemon; this guide uses the host's system Tor for the relay onion service.
 - Accurate system time (NTP).
 - Minimal disk; logs and Tor state only.
 
@@ -26,7 +26,7 @@ cargo build --release -p gt-relay
 sudo install -m 0755 target/release/gutternet-relay /usr/local/bin/gutternet-relay
 ```
 
-The client release archive also bundles an unmodified Tor 0.4.9.18 runtime (`tor/`) that the client uses by default; the relay's onion service in section 3 still uses the host's system Tor.
+The client release archive also bundles an unmodified Tor 0.4.9.18 runtime (`tor/`) and unmodified `lyrebird` 0.10.0 (`tor/pluggable_transports/lyrebird`) that the client uses by default; the relay's onion service in section 3 still uses the host's system Tor, and client bridge flags do not configure the host Tor daemon.
 
 Create a dedicated unprivileged service account:
 
@@ -57,7 +57,7 @@ HiddenServicePort 80 127.0.0.1:7777
 Notes:
 
 - **Do not add `HiddenServiceAuthorizeClient` or `ClientAuth`.** The relay is a public rendezvous point; adding client authorization would make it unreachable for normal clients.
-- If the host network blocks direct Tor connections, configure a pluggable transport for Tor's own egress (for example `obfs4proxy` or `snowflake-client` with `UseBridges 1` in `torrc`). This only affects how the host's Tor client reaches the Tor network; the hidden service and client behavior are unchanged.
+- If the host network blocks direct Tor connections, configure a pluggable transport for the **host Tor daemon's** own egress (for example `obfs4proxy` or `snowflake-client` with `UseBridges 1` in `torrc`). This only affects how the host's Tor client reaches the Tor network; the hidden service and client behavior are unchanged. The release client's bundled `lyrebird` and its `--snowflake`/`--bridge` flags apply to clients, not to the relay host's system Tor; operators must configure the host Tor package's own PT separately.
 - The hidden service directory must be owned by the user Tor runs as, with mode `0700`. On Debian/Ubuntu the Tor package user is usually `debian-tor`; on other distributions it may be `tor`. Either let Tor create the directory or pre-create it, for example:
   ```sh
   sudo install -d -m 0700 -o debian-tor -g debian-tor /var/lib/tor/gutternet-relay
@@ -146,7 +146,7 @@ For local development, run `cargo run -p gt-relay -- --listen 127.0.0.1:7777` an
 cargo run -p gt-app -- --local --relay 127.0.0.1:7777
 ```
 
-`--local` uses plain loopback TCP, provides no anonymity, and only accepts a loopback relay address for code-word pairing (it is not for production). Invite mode works in `--local` without a relay. Check the full option list with `cargo run -p gt-app -- --help` (`--tor-bin`, `--data-dir`, `--bootstrap-timeout-secs`, `--ephemeral`, `--history`, `--lang` are also available). The client in a release archive resolves its bundled `tor/tor` by default; a development build uses a system `tor` or `--tor-bin`/`GUTTERNET_TOR_BIN`.
+`--local` uses plain loopback TCP, provides no anonymity, and only accepts a loopback relay address for code-word pairing (it is not for production). Invite mode works in `--local` without a relay. Check the full option list with `cargo run -p gt-app -- --help` (`--tor-bin`, `--pt-bin`, `--snowflake`, `--bridge`, `--bridges-file`, `--data-dir`, `--bootstrap-timeout-secs`, `--ephemeral`, `--history`, `--lang` are also available). The client in a release archive resolves its bundled `tor/tor` and, when bridges are configured, its bundled `tor/pluggable_transports/lyrebird` by default; a development build uses a system `tor` (or `--tor-bin`/`GUTTERNET_TOR_BIN`) and `lyrebird` from the resolved Tor directory, `--pt-bin`/`GUTTERNET_PT_BIN` or `PATH`. Clients whose network blocks direct Tor can use `--snowflake`, `--bridge`, `--bridges-file` or `<data-dir>/bridges.txt` to configure bridges; this only affects the client's Tor connection, does not configure the relay host, and does not guarantee censorship circumvention. Bridge lines are stored in plaintext (`0600`) and are not encrypted by the vault.
 
 ## 6. Operating notes
 
@@ -155,7 +155,7 @@ cargo run -p gt-app -- --local --relay 127.0.0.1:7777
 - **Onion address continuity:** the `.onion` hostname you configure in clients is derived from keys in `HiddenServiceDir` (Tor's own hidden service, separate from the client's ephemeral chat services). Back that directory up if you want to keep the same address after a rebuild; treat the backup as sensitive (it contains the onion service private keys) and protect it offline. Deleting the directory rotates the address and requires clients to update their configuration.
 - **Limits:** the relay enforces 8192-byte frames (including empty-frame rejection), one waiter per slot, the waiting-room cap (`--max-rooms`, default 4096), and waiting expiry (`--wait-timeout-secs`, default 600). There is no separate idle-timeout option or persistence layer. Verify these and monitor memory; a misbehaving relay that accepts unbounded frames or rooms can be exhausted on a small VPS.
 - **No high availability:** a single relay is a single point of failure and a single observation point for slot metadata. Running several relays is a roadmap item; protocol v1 does not define multi-relay operation.
-- **Tor updates:** keep Tor and the OS patched. The relay itself has no long-term secrets, but Tor's onion service keys are on the host. The client release archive pins Tor 0.4.9.18; Tor security updates for clients require a new pre-alpha release.
+- **Tor updates:** keep Tor and the OS patched. The relay itself has no long-term secrets, but Tor's onion service keys are on the host. The client release archive pins Tor 0.4.9.18 and `lyrebird` 0.10.0; Tor or `lyrebird` security updates for clients require a new pre-alpha release. The relay host uses its distribution's system Tor and updates it independently of the client bundle.
 - **Abuse and legal:** the relay forwards opaque encrypted frames only and stores nothing, so it cannot moderate content. It still observes slot numbers, connection timing and frame sizes (see [`THREAT_MODEL.md`](THREAT_MODEL.md)). Follow applicable law and publish your own logging/retention policy if you operate a public instance.
 
 ## 7. License note for operators

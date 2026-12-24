@@ -106,6 +106,61 @@ async fn missing_tor_binary_is_a_spawn_error() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+#[tokio::test]
+async fn bridges_write_lyrebird_transport_and_bridge_lines() {
+    let base = unique_dir("bridges");
+    let script = write_script(&base.join("bin"), "echo 'fake tor exploded' >&2; exit 7");
+    let pt = base.join("lyrebird");
+    std::fs::create_dir_all(pt.parent().unwrap()).unwrap();
+    std::fs::write(&pt, b"").unwrap();
+    let data_dir = base.join("data");
+
+    let mut config = TorConfig::new(&data_dir);
+    config.tor_bin = Some(script);
+    config.pt_bin = Some(pt.clone());
+    config.bridges = vec![
+        "snowflake 192.0.2.3:80 2B280B23E1107BB62ABFC40DDCC8824814F80A72".to_string(),
+        "Bridge obfs4 127.0.0.1:1234 cert=abc".to_string(),
+    ];
+    let err = SystemTor::start(config).await.unwrap_err();
+    assert!(
+        matches!(err, TorError::ProcessExited { .. }),
+        "err: {err:?}"
+    );
+
+    let contents = std::fs::read_to_string(data_dir.join("tor/torrc")).unwrap();
+    assert!(contents.contains("UseBridges 1"));
+    assert!(contents.contains(&format!(
+        "ClientTransportPlugin snowflake,obfs4 exec {}",
+        pt.display()
+    )));
+    assert!(
+        contents.contains("Bridge snowflake 192.0.2.3:80 2B280B23E1107BB62ABFC40DDCC8824814F80A72")
+    );
+    assert!(contents.contains("Bridge obfs4 127.0.0.1:1234 cert=abc"));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn bridges_require_an_existing_lyrebird_binary() {
+    let base = unique_dir("bridges-missing-pt");
+    let script = write_script(&base.join("bin"), "exit 7");
+    let data_dir = base.join("data");
+
+    let mut config = TorConfig::new(&data_dir);
+    config.tor_bin = Some(script);
+    config.pt_bin = Some(base.join("does-not-exist-lyrebird"));
+    config.bridges =
+        vec!["snowflake 192.0.2.3:80 2B280B23E1107BB62ABFC40DDCC8824814F80A72".to_string()];
+    let err = SystemTor::start(config).await.unwrap_err();
+    assert!(
+        matches!(err, TorError::PluggableTransportNotFound(_)),
+        "err: {err:?}"
+    );
+    assert!(!data_dir.join("tor/torrc").exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn bundled_shared_libraries_are_exposed_to_tor_child() {

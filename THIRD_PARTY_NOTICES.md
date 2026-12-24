@@ -31,19 +31,24 @@ The `gutternet` client statically links the OpenTUI native renderer at version
   relinking information. The default release path builds without video and
   does not include either file.
 
-## Tor runtime
+## Tor runtime and lyrebird pluggable transport
 
-Release archives bundle the unmodified `tor` binary and libraries from the
-Tor Project's official **tor-expert-bundle 16.0.4** for Linux x86_64, which
-contains Tor 0.4.9.18:
+Release archives bundle the unmodified `tor` binary and libraries plus the
+unmodified `lyrebird` pluggable-transport binary from the Tor Project's
+official **tor-expert-bundle 16.0.4** for Linux x86_64, which contains
+Tor 0.4.9.18 and `lyrebird` 0.10.0:
 
 - Archive: `tor-expert-bundle-linux-x86_64-16.0.4.tar.gz`
 - SHA-256: `a5ac5838df392c793e98170ff86b4de01d85e9ac11a6471e5c8b6b60c83fc6c7`
   (from the Tor Project's signed `sha256sums-signed-build.txt` for 16.0.4)
 - Contents shipped by GutterNet: `tor/tor`, `tor/libcrypto.so.3`,
-  `tor/libssl.so.3`, `tor/libevent-2.1.so.7`, `tor/geoip`, `tor/geoip6`.
-  The upstream bundle's pluggable transports (`lyrebird`, `conjure-client`)
-  are not shipped or used by the client yet.
+  `tor/libssl.so.3`, `tor/libevent-2.1.so.7`, `tor/geoip`, `tor/geoip6`, and
+  the unmodified pluggable transport `tor/pluggable_transports/lyrebird`
+  (lyrebird 0.10.0, from the same expert-bundle archive). `lyrebird`
+  implements Tor pluggable transports including Snowflake, obfs4, WebTunnel
+  and meek_lite (plus obfs2/obfs3/scramblesuit). The upstream bundle's
+  `conjure-client` pluggable transport is **not** shipped or wired into the
+  client.
 - Notices: the expert-bundle `tor` binary is built in GPL mode and identifies
   itself as GPLv3; Tor's upstream source is distributed under the 3-clause BSD
   license (see `licenses/tor/tor.txt`), and the bundle also carries GPL-mode
@@ -51,18 +56,29 @@ contains Tor 0.4.9.18:
   `licenses/tor/GPL-3.0.txt`. The bundled OpenSSL libraries are Apache-2.0
   (`licenses/tor/openssl.txt`) and libevent is BSD-3-Clause
   (`licenses/tor/libevent.txt`). `geoip`/`geoip6` are distributed under
-  CC BY-SA 4.0 as noted in `licenses/tor/tor.txt`.
+  CC BY-SA 4.0 as noted in `licenses/tor/tor.txt`. The full third-party
+  license/notice bundle for `lyrebird` is shipped as
+  `licenses/tor/lyrebird.txt`, copied from the archive's upstream
+  `docs/lyrebird.txt`.
 - Corresponding Source for Tor 0.4.9.18 is available from the Tor Project at
   <https://dist.torproject.org/tor-0.4.9.18.tar.gz>; the Tor Browser build
   scripts matching the expert bundle are at
   <https://gitlab.torproject.org/tpo/applications/tor-browser-build>.
   `tor/tor` is shipped unmodified from the upstream expert bundle.
+  `lyrebird` 0.10.0 is shipped unmodified from the same archive; its upstream
+  project and source are at
+  <https://gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird>.
 - The Tor binary is dynamically linked against standard system libraries
   (glibc, zlib); its OpenSSL and libevent libraries are bundled under `tor/`
-  and located by `gt-tor` for the Tor child process only.
+  and located by `gt-tor` for the Tor child process only. `lyrebird` is a
+  third-party Go binary dynamically linked against system libraries
+  (glibc/resolv/pthread); it is shipped under `tor/pluggable_transports/` and
+  located by `gt-tor` for the Tor client process when bridges are configured.
 
-Tor security updates require a new GutterNet release with a new pinned bundle;
-see `docs/ARCHITECTURE.md` and `docs/adr/0002-tor-backend.md`.
+Tor and `lyrebird` security updates require a new GutterNet release with a new
+pinned bundle; see `docs/ARCHITECTURE.md`,
+`docs/adr/0002-tor-backend.md` and
+`docs/adr/0004-bridges-pluggable-transports.md`.
 
 ## Rust dependencies
 

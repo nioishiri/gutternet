@@ -7,11 +7,12 @@ mod net;
 mod storage;
 mod ui;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
+use gt_tor::DEFAULT_SNOWFLAKE_BRIDGES;
 
 use backend::{BackendConfig, DEFAULT_RELAY};
 use i18n::Lang;
@@ -38,6 +39,24 @@ struct Args {
     /// `tor/tor` next to this binary, or `tor` in PATH).
     #[arg(long)]
     tor_bin: Option<PathBuf>,
+
+    /// Path to the lyrebird pluggable transport binary (defaults to
+    /// GUTTERNET_PT_BIN, a bundled `tor/pluggable_transports/lyrebird`, or
+    /// `lyrebird` in PATH). Used when bridges are configured.
+    #[arg(long)]
+    pt_bin: Option<PathBuf>,
+
+    /// Use the built-in public Snowflake bridges with the bundled lyrebird.
+    #[arg(long)]
+    snowflake: bool,
+
+    /// Use a Tor bridge line (repeatable, with or without a leading `Bridge `).
+    #[arg(long, value_name = "LINE")]
+    bridge: Vec<String>,
+
+    /// Read Tor bridge lines from a file (one per line, `#` comments allowed).
+    #[arg(long, value_name = "PATH")]
+    bridges_file: Option<PathBuf>,
 
     /// Directory for Tor state and the encrypted vault.
     #[arg(long)]
@@ -82,6 +101,53 @@ fn resolve_lang(cli: Option<String>, env: Option<String>) -> Result<Lang> {
     }
 }
 
+fn read_bridge_file(path: &Path) -> Result<Vec<String>> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("read bridges file {}", path.display()))?;
+    Ok(text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::to_string)
+        .collect())
+}
+
+fn resolve_bridges(
+    snowflake: bool,
+    cli_bridges: &[String],
+    bridges_file: Option<&Path>,
+    data_dir: &Path,
+) -> Result<Vec<String>> {
+    if snowflake {
+        if !cli_bridges.is_empty() || bridges_file.is_some() {
+            bail!("--snowflake cannot be combined with --bridge or --bridges-file");
+        }
+        return Ok(DEFAULT_SNOWFLAKE_BRIDGES
+            .iter()
+            .map(|line| (*line).to_string())
+            .collect());
+    }
+    let mut bridges = cli_bridges.to_vec();
+    if let Some(path) = bridges_file {
+        let parsed = read_bridge_file(path)?;
+        if parsed.is_empty() {
+            bail!("bridges file {} contains no bridge lines", path.display());
+        }
+        bridges.extend(parsed);
+    }
+    if bridges.is_empty() {
+        let auto = data_dir.join("bridges.txt");
+        if auto.is_file() {
+            let parsed = read_bridge_file(&auto)?;
+            if parsed.is_empty() {
+                bail!("bridges file {} contains no bridge lines", auto.display());
+            }
+            bridges = parsed;
+        }
+    }
+    Ok(bridges)
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
 
@@ -114,14 +180,32 @@ fn main() -> Result<()> {
         bail!("--history requires the encrypted vault and cannot be combined with --ephemeral");
     }
 
+    if args.local && (args.snowflake || !args.bridge.is_empty() || args.bridges_file.is_some()) {
+        bail!(
+            "--snowflake, --bridge and --bridges-file require Tor mode and cannot be combined with --local"
+        );
+    }
+
     let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
     std::fs::create_dir_all(&data_dir)
         .with_context(|| format!("create data dir {}", data_dir.display()))?;
+    let bridges = if args.local {
+        Vec::new()
+    } else {
+        resolve_bridges(
+            args.snowflake,
+            &args.bridge,
+            args.bridges_file.as_deref(),
+            &data_dir,
+        )?
+    };
 
     let config = BackendConfig {
         relay,
         local: args.local,
         tor_bin: args.tor_bin,
+        pt_bin: args.pt_bin,
+        bridges,
         data_dir,
         bootstrap_timeout: Duration::from_secs(args.bootstrap_timeout_secs),
         ephemeral: args.ephemeral,
@@ -158,5 +242,76 @@ mod tests {
             Lang::Russian
         );
         assert!(resolve_lang(Some("de".into()), None).is_err());
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("gt-app-main-{tag}-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn snowflake_preset_uses_builtin_bridge_lines() {
+        let dir = temp_dir("snowflake");
+        let bridges = resolve_bridges(true, &[], None, &dir).unwrap();
+        assert_eq!(bridges.len(), DEFAULT_SNOWFLAKE_BRIDGES.len());
+        assert_eq!(bridges[0], DEFAULT_SNOWFLAKE_BRIDGES[0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snowflake_conflicts_with_explicit_bridge_options() {
+        let dir = temp_dir("conflict");
+        assert!(resolve_bridges(true, &["obfs4 127.0.0.1:1".into()], None, &dir).is_err());
+        let file = dir.join("bridges.txt");
+        std::fs::write(&file, "obfs4 127.0.0.1:1\n").unwrap();
+        assert!(resolve_bridges(true, &[], Some(&file), &dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_and_bridges_file_lines_are_combined() {
+        let dir = temp_dir("combine");
+        let file = dir.join("list.txt");
+        std::fs::write(&file, "# comment\n\nobfs4 127.0.0.1:2 cert=x\n").unwrap();
+        let bridges =
+            resolve_bridges(false, &["snowflake 127.0.0.1:1".into()], Some(&file), &dir).unwrap();
+        assert_eq!(
+            bridges,
+            vec![
+                "snowflake 127.0.0.1:1".to_string(),
+                "obfs4 127.0.0.1:2 cert=x".to_string()
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bridges_txt_in_data_dir_is_loaded_by_default() {
+        let dir = temp_dir("auto");
+        assert!(resolve_bridges(false, &[], None, &dir).unwrap().is_empty());
+        std::fs::write(
+            dir.join("bridges.txt"),
+            "# snowflake\nsnowflake 127.0.0.1:1 cert=x\n",
+        )
+        .unwrap();
+        let bridges = resolve_bridges(false, &[], None, &dir).unwrap();
+        assert_eq!(bridges, vec!["snowflake 127.0.0.1:1 cert=x".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_or_empty_bridges_file_is_an_error() {
+        let dir = temp_dir("missing");
+        let missing = dir.join("nope.txt");
+        assert!(resolve_bridges(false, &[], Some(&missing), &dir).is_err());
+        let empty = dir.join("empty.txt");
+        std::fs::write(&empty, "# nothing here\n\n").unwrap();
+        assert!(resolve_bridges(false, &[], Some(&empty), &dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

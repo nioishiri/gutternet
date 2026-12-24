@@ -55,6 +55,8 @@ pub struct BackendConfig {
     pub relay: Option<RelayTarget>,
     pub local: bool,
     pub tor_bin: Option<PathBuf>,
+    pub pt_bin: Option<PathBuf>,
+    pub bridges: Vec<String>,
     pub data_dir: PathBuf,
     pub bootstrap_timeout: Duration,
     pub ephemeral: bool,
@@ -311,8 +313,10 @@ fn send_event(proxy: &AppProxy, event: BackendEvent) {
 async fn run_tor_start(config: BackendConfig, tx: UnboundedSender<InternalEvent>) {
     let tor_config = TorConfig {
         tor_bin: config.tor_bin.clone(),
+        pt_bin: config.pt_bin.clone(),
         data_dir: config.data_dir.join("tor"),
         bootstrap_timeout: config.bootstrap_timeout,
+        bridges: config.bridges.clone(),
         extra_torrc_lines: Vec::new(),
     };
     let lang = config.lang;

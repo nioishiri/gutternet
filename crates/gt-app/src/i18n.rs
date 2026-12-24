@@ -715,8 +715,8 @@ catalog! {
         "failed to send acknowledgement",
     ),
     TorBootstrapTimeout => (
-        "Время ожидания запуска Tor истекло; сеть может блокировать Tor (мосты — в планах).",
-        "Tor bootstrap timed out; the network may block Tor (bridges are a roadmap item).",
+        "Время ожидания запуска Tor истекло; сеть может блокировать Tor. Попробуйте мосты: --snowflake, --bridge или --bridges-file.",
+        "Tor bootstrap timed out; the network may block Tor. Try bridges: --snowflake, --bridge or --bridges-file.",
     ),
 
     // Storage validation.

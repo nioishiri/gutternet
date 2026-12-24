@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
-use crate::config::{TorConfig, resolve_tor_bin};
+use crate::config::{TorConfig, resolve_pt_bin, resolve_tor_bin};
 use crate::control::{ControlConnection, extract_bootstrap_phase};
 use crate::error::{Result, TorError};
 use crate::onion::{build_add_onion_command, normalize_onion_id, parse_add_onion_reply};
@@ -73,13 +73,14 @@ impl SystemTor {
         let paths = prepare_paths(&config).await?;
         let (socks_port, control_port) = pick_free_ports()?;
         let geoip_lines = bundled_geoip_lines(&tor_bin)?;
-        let torrc_contents = build_torrc(
-            &paths,
-            socks_port,
-            control_port,
-            &geoip_lines,
-            &config.extra_torrc_lines,
-        )?;
+        let mut extra_lines = Vec::new();
+        if !config.bridges.is_empty() {
+            let pt_bin = resolve_pt_executable(&config, &tor_bin)?;
+            extra_lines.extend(bridge_torrc_lines(&config.bridges, &pt_bin)?);
+        }
+        extra_lines.extend(config.extra_torrc_lines.iter().cloned());
+        let torrc_contents =
+            build_torrc(&paths, socks_port, control_port, &geoip_lines, &extra_lines)?;
         write_private_file(&paths.torrc, torrc_contents.as_bytes()).await?;
 
         // Truncate the stderr capture file and obtain a handle for the child.
@@ -382,6 +383,108 @@ fn bundled_geoip_lines(tor_bin: &Path) -> Result<Vec<String>> {
     Ok(lines)
 }
 
+/// Pluggable transports implemented by the bundled `lyrebird` binary.
+const LYREBIRD_TRANSPORTS: [&str; 7] = [
+    "meek_lite",
+    "obfs2",
+    "obfs3",
+    "obfs4",
+    "scramblesuit",
+    "snowflake",
+    "webtunnel",
+];
+
+/// Resolves the `lyrebird` binary and verifies that an executable file exists.
+fn resolve_pt_executable(config: &TorConfig, tor_bin: &Path) -> Result<PathBuf> {
+    let candidate = resolve_pt_bin(config, tor_bin);
+    if candidate.is_absolute() || candidate.components().count() > 1 {
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+        return Err(TorError::PluggableTransportNotFound(candidate));
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let full = dir.join(&candidate);
+            if full.is_file() {
+                return Ok(full);
+            }
+        }
+    }
+    Err(TorError::PluggableTransportNotFound(candidate))
+}
+
+/// Converts user-supplied bridge lines into torrc directives using the
+/// bundled `lyrebird` pluggable transport.
+fn bridge_torrc_lines(bridges: &[String], pt_bin: &Path) -> Result<Vec<String>> {
+    let mut normalized = Vec::new();
+    let mut transports: Vec<&'static str> = Vec::new();
+    for raw in bridges {
+        if raw.contains(['\n', '\r']) {
+            return Err(TorError::Config("bridge lines must be single lines".into()));
+        }
+        if raw.chars().any(|c| c.is_control()) {
+            return Err(TorError::Config(
+                "bridge lines must not contain control characters".into(),
+            ));
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let stripped = trimmed
+            .strip_prefix("Bridge ")
+            .or_else(|| trimmed.strip_prefix("bridge "))
+            .map(str::trim)
+            .unwrap_or(trimmed);
+        if stripped.is_empty() {
+            return Err(TorError::Config(
+                "bridge line is empty after removing the Bridge prefix".into(),
+            ));
+        }
+        let transport = stripped.split_whitespace().next().unwrap_or_default();
+        let Some(transport) = LYREBIRD_TRANSPORTS
+            .iter()
+            .copied()
+            .find(|known| *known == transport)
+        else {
+            return Err(TorError::Config(format!(
+                "unsupported bridge transport: {transport} (lyrebird supports {})",
+                LYREBIRD_TRANSPORTS.join(", ")
+            )));
+        };
+        if !transports.contains(&transport) {
+            transports.push(transport);
+        }
+        normalized.push(stripped.to_string());
+    }
+    if normalized.is_empty() {
+        return Err(TorError::Config(
+            "bridges are configured but no bridge lines were supplied".into(),
+        ));
+    }
+    // Tor passes the `exec` command line to the OS without stripping torrc
+    // quotes, so the path must be emitted raw and must not contain whitespace
+    // or control characters.
+    let pt_path = torrc_raw_path(pt_bin)?;
+    if pt_path.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(TorError::Config(
+            "pluggable transport path must not contain whitespace or control characters".into(),
+        ));
+    }
+    let mut lines = Vec::with_capacity(normalized.len() + 2);
+    lines.push("UseBridges 1".to_string());
+    lines.push(format!(
+        "ClientTransportPlugin {} exec {}",
+        transports.join(","),
+        pt_path
+    ));
+    for line in normalized {
+        lines.push(format!("Bridge {line}"));
+    }
+    Ok(lines)
+}
+
 /// Builds the torrc contents for an isolated instance.
 fn build_torrc(
     paths: &TorPaths,
@@ -628,6 +731,82 @@ mod tests {
         assert!(bridge_idx > ipv6_idx);
         assert!(use_bridges_idx > ipv6_idx);
         assert!(!rc.contains("# a comment"));
+    }
+
+    #[test]
+    fn snowflake_preset_generates_bridge_torrc() {
+        let lines: Vec<String> = crate::config::DEFAULT_SNOWFLAKE_BRIDGES
+            .iter()
+            .map(|line| (*line).to_string())
+            .collect();
+        let rc = bridge_torrc_lines(&lines, Path::new("/opt/tor/pluggable_transports/lyrebird"))
+            .unwrap();
+        assert_eq!(rc[0], "UseBridges 1");
+        assert_eq!(
+            rc[1],
+            "ClientTransportPlugin snowflake exec /opt/tor/pluggable_transports/lyrebird"
+        );
+        assert_eq!(rc.len(), 4);
+        assert_eq!(rc[2], format!("Bridge {}", lines[0]));
+        assert_eq!(rc[3], format!("Bridge {}", lines[1]));
+    }
+
+    #[test]
+    fn bridge_lines_accept_prefix_and_multiple_transports() {
+        let lines = vec![
+            "Bridge obfs4 127.0.0.1:1234 cert=abc".to_string(),
+            "webtunnel https://example.onion/path".to_string(),
+            "Bridge obfs4 127.0.0.1:5678 cert=def".to_string(),
+            String::new(),
+            "# comment".to_string(),
+        ];
+        let rc = bridge_torrc_lines(&lines, Path::new("/usr/bin/lyrebird")).unwrap();
+        assert_eq!(rc[0], "UseBridges 1");
+        assert_eq!(
+            rc[1],
+            "ClientTransportPlugin obfs4,webtunnel exec /usr/bin/lyrebird"
+        );
+        assert_eq!(rc[2], "Bridge obfs4 127.0.0.1:1234 cert=abc");
+        assert_eq!(rc[3], "Bridge webtunnel https://example.onion/path");
+        assert_eq!(rc[4], "Bridge obfs4 127.0.0.1:5678 cert=def");
+    }
+
+    #[test]
+    fn bridge_lines_reject_unsupported_or_malformed_lines() {
+        let pt = Path::new("/usr/bin/lyrebird");
+        for bad in [
+            "conjure https://example.invalid".to_string(),
+            "unknown 127.0.0.1:80".to_string(),
+            "snowflake 127.0.0.1:80\nBridge evil".to_string(),
+            "snowflake 127.0.0.1:80\r".to_string(),
+            "snowflake\t127.0.0.1:80".to_string(),
+            "Bridge ".to_string(),
+        ] {
+            let err = bridge_torrc_lines(&[bad], pt).unwrap_err();
+            assert!(matches!(err, TorError::Config(_)), "err: {err:?}");
+        }
+        let err = bridge_torrc_lines(&["# only a comment".to_string()], pt).unwrap_err();
+        assert!(matches!(err, TorError::Config(_)), "err: {err:?}");
+        for bad_pt in [
+            "/opt/with space/lyrebird",
+            "/opt/with\"quote/lyrebird",
+            "/opt/with\u{1}control/lyrebird",
+        ] {
+            let err = bridge_torrc_lines(
+                &["snowflake 192.0.2.3:80 2B280B23E1107BB62ABFC40DDCC8824814F80A72".to_string()],
+                Path::new(bad_pt),
+            )
+            .unwrap_err();
+            assert!(matches!(err, TorError::Config(_)), "err: {err:?}");
+        }
+    }
+
+    #[test]
+    fn missing_pt_binary_is_reported_before_spawn() {
+        let mut cfg = TorConfig::new("/tmp/gt-pt-missing-data");
+        cfg.pt_bin = Some(PathBuf::from("/nonexistent-lyrebird"));
+        let err = resolve_pt_executable(&cfg, Path::new("tor")).unwrap_err();
+        assert!(matches!(err, TorError::PluggableTransportNotFound(_)));
     }
 
     #[test]

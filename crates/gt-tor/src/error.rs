@@ -88,6 +88,12 @@ pub enum TorError {
     #[error("invalid host: {0}")]
     InvalidHost(String),
 
+    /// A required pluggable transport binary could not be found.
+    #[error(
+        "pluggable transport binary not found: {0} (configured bridges require lyrebird; use a release archive, install lyrebird, or set --pt-bin/GUTTERNET_PT_BIN)"
+    )]
+    PluggableTransportNotFound(PathBuf),
+
     /// The supplied configuration is invalid.
     #[error("invalid tor configuration: {0}")]
     Config(String),

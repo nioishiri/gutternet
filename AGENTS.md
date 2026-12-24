@@ -13,12 +13,19 @@ when your task needs them. Do not read every document in `docs/` up front.
   Russian by default with English via `--lang en` / `GUTTERNET_LANG=en`.
   Self-contained Linux x86_64 release packaging exists (workspace version
   `0.1.0-pre.1`; first tagged pre-release intended as `v0.1.0-pre.1`, artifacts
-  unsigned and not claimed reproducible). Passphrase rekey and automated real-Tor
-  E2E in CI are still missing.
+  unsigned and not claimed reproducible; the published `v0.1.0-pre.1` archive
+  predates the bridge/`lyrebird` packaging now in the release scripts, so a new
+  release is required to ship it). Tor bridges/pluggable transports are supported
+  via CLI/config (`--snowflake`, `--bridge`, `--bridges-file`,
+  `<data-dir>/bridges.txt`) using the unmodified bundled `lyrebird` 0.10.0 from the
+  pinned expert bundle (Snowflake, obfs4, WebTunnel, meek_lite); there is no bridges
+  TUI panel and no `conjure-client`. Passphrase rekey and automated real-Tor E2E in
+  CI are still missing.
 - **Stack:** Rust (edition 2024, MSRV 1.88), official OpenTUI 0.9.19 Rust crates
   (native Zig renderer, no JavaScript; release archives build it video-free),
   isolated C Tor child process (system `tor` in dev; bundled unmodified Tor
-  0.4.9.18 in release archives), SPAKE2, Noise XX, XChaCha20-Poly1305, Argon2id.
+  0.4.9.18 with `lyrebird` 0.10.0 in release archives), SPAKE2, Noise XX,
+  XChaCha20-Poly1305, Argon2id.
 - **License:** AGPL-3.0-or-later. **Repo:** https://github.com/nioishiri/gutternet
 - **Platform priority:** Linux x86_64. UI strings are Russian by default and also
   English (`--lang en` / `GUTTERNET_LANG=en`); technical docs are English.
@@ -41,7 +48,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 Release packaging (Linux x86_64; official artifacts are built by CI on `ubuntu-24.04`):
 
 ```sh
-bash scripts/fetch-tor.sh                 # pinned tor-expert-bundle 16.0.4 / Tor 0.4.9.18
+bash scripts/fetch-tor.sh                 # pinned tor-expert-bundle 16.0.4 / Tor 0.4.9.18 + lyrebird 0.10.0
 bash scripts/build-opentui-videofree.sh   # OpenTUI 0.9.19 without FFmpeg (pinned source + Zig 0.17.1)
 bash scripts/package-release.sh           # stages dist/gutternet-<version>-linux-x64 + tar.gz + SHA256SUMS
 bash scripts/verify-release.sh            # contents, checksums, versions, ldd, clean-env checks
@@ -66,12 +73,17 @@ port 80): `cargo run -p gt-app -- --relay <onion> [--data-dir <dir>]`. In a
 release archive the client uses bundled `<exe_dir>/tor/tor` by default; dev builds
 need system `tor` unless `--tor-bin` / `GUTTERNET_TOR_BIN` is set. Selection order:
 `TorConfig.tor_bin` > `GUTTERNET_TOR_BIN` > bundled `<exe_dir>/tor/tor` > `PATH`.
-`--ephemeral` disables the vault; `--history` opts into persisted message history
-(default off, incompatible with `--ephemeral`). The vault lives at
-`<data-dir>/vault.json.enc`; Tor state lives under the same data dir.
-Release relay: `cargo build --release -p gt-relay` (does not need OpenTUI) or use
-the `gutternet-relay` binary from a release archive; deploying its onion service
-still uses system Tor on the host.
+Bridges in censored networks: `--snowflake` (built-in public Snowflake preset),
+`--bridge <LINE>` (repeatable), `--bridges-file <PATH>`, or an auto-loaded
+`<data-dir>/bridges.txt` when no bridge flags are given. Resolution of the PT
+binary: `TorConfig.pt_bin` (set by `--pt-bin`) > `GUTTERNET_PT_BIN` > bundled
+`<tor dir>/pluggable_transports/lyrebird` > `lyrebird` in `PATH`. `--local`
+rejects bridge flags. `--ephemeral` disables the vault; `--history` opts into
+persisted message history (default off, incompatible with `--ephemeral`). The
+vault lives at `<data-dir>/vault.json.enc`; Tor state lives under the same data
+dir. Release relay: `cargo build --release -p gt-relay` (does not need OpenTUI)
+or use the `gutternet-relay` binary from a release archive; deploying its onion
+service still uses system Tor on the host.
 
 ## Repository map
 
@@ -83,8 +95,9 @@ crates/
     framing.rs   4-byte BE length framing; RELAY_FRAME_MAX=8192, DIRECT_FRAME_MAX=65536
     pairing.rs   SPAKE2, HKDF keys, sealed PeerHello, SAS, prologue, invite_prologue
     noise.rs     Identity (X25519), Noise XX handshake, SecureChannel, ChatMessage
-  gt-tor/     managed C Tor child process. Entry: src/lib.rs (SystemTor, TorStream)
-    tor.rs       spawn tor, torrc incl. adjacent geoip, child-only LD_LIBRARY_PATH for bundled libs, cookie auth, bootstrap, ADD_ONION/DEL_ONION, shutdown
+  gt-tor/     managed C Tor child process + lyrebird bridges. Entry: src/lib.rs (SystemTor, TorStream)
+    config.rs    TorConfig (tor_bin/pt_bin/bridges/extra_torrc_lines), binary resolution, DEFAULT_SNOWFLAKE_BRIDGES
+    tor.rs       spawn tor, torrc incl. adjacent geoip and bridge directives, PT validation, child-only LD_LIBRARY_PATH for bundled libs, cookie auth, bootstrap, ADD_ONION/DEL_ONION, shutdown
     control.rs   minimal Tor control-protocol client
     socks.rs     SOCKS5 ATYP=DOMAINNAME client
     onion.rs     OnionService parsing/validation
@@ -94,19 +107,19 @@ crates/
     encrypt_bytes/decrypt_bytes, save_encrypted/load_encrypted, save_json_atomic/load_json,
     create/unlock/Vault::{path,save} (Argon2id once, cached key + fresh nonce per save)
   gt-app/     binary `gutternet`: OpenTUI frontend + async backend + vault integration
-    main.rs      CLI (--relay, --local, --tor-bin, --data-dir, --bootstrap-timeout-secs, --ephemeral, --history, --lang)
+    main.rs      CLI (--relay, --local, --tor-bin, --pt-bin, --snowflake, --bridge, --bridges-file, --data-dir, --bootstrap-timeout-secs, --ephemeral, --history, --lang)
     i18n.rs      Russian/English string catalog, dynamic status/notice formatters
     ui.rs        OpenTUI widgets, panels, key handling, vault setup/unlock prompts, SAS and invite safety-code confirmation panels, key-mismatch reset/confirmation panels, Ctrl+C clipboard copy, ChatView rendering
-    backend.rs   actor: Tor startup, vault lifecycle, restore/reconnect, per-chat tasks, SAS/invite safety-code gates, key-mismatch reset, direct supervisor
+    backend.rs   actor: Tor startup (including bridge config), vault lifecycle, restore/reconnect, per-chat tasks, SAS/invite safety-code gates, key-mismatch reset, direct supervisor
     storage.rs   versioned AppState/SavedChat JSON payload, validation, restore views, ContactInfo
     net.rs       Net::{Tor,Local}, RelayTarget parsing, BoxStream transport abstraction
     model.rs     UiCommand, BackendEvent, ChatView, ChatPhase, DeliveryStatus, VaultView
-docs/         PROTOCOL.md, ARCHITECTURE.md, THREAT_MODEL.md, ROADMAP.md, DEPLOYMENT.md, adr/, ...
+docs/         PROTOCOL.md, ARCHITECTURE.md, THREAT_MODEL.md, ROADMAP.md, DEPLOYMENT.md, adr/ (incl. 0004 bridges/PT), ...
 deploy/       systemd unit + torrc snippet + relay deployment steps
-scripts/      fetch-opentui.sh, fetch-tor.sh, build-opentui-videofree.sh,
+scripts/      fetch-opentui.sh, fetch-tor.sh (Tor + lyrebird), build-opentui-videofree.sh,
               package-release.sh, verify-release.sh
 licenses/     GPL-3.0.txt (shipped for Tor's GPL-mode expert-bundle binary)
-THIRD_PARTY_NOTICES.md  OpenTUI/Tor/Rust notices and Tor Corresponding Source links
+THIRD_PARTY_NOTICES.md  OpenTUI/Tor/lyrebird/Rust notices and Tor Corresponding Source links
 docs/releases/  release notes (v0.1.0-pre.1.md; required by release workflow)
 .cargo/       sets OPENTUI_LIB_DIR=vendor/opentui-native
 .github/      ci.yml (fmt, clippy, tests on Linux x64); release.yml (Ubuntu 24.04
@@ -122,6 +135,7 @@ docs/releases/  release notes (v0.1.0-pre.1.md; required by release workflow)
 | Chat lifecycle, reconnect, outbox | `crates/gt-app/src/backend.rs` (`run_code`, `run_invite_*`, `run_direct`, restore), `storage.rs`, `net.rs`, `model.rs` | THREAT_MODEL, ADRs |
 | Relay server/client | `docs/PROTOCOL.md` §2, `crates/gt-relay/src/lib.rs`, `tests/relay.rs` | gt-app UI |
 | Tor process, onion services | `crates/gt-tor/src/tor.rs`, `control.rs`, `socks.rs`, `onion.rs`; ADR 0002 | gt-app UI |
+| Bridges / pluggable transports | `crates/gt-tor/src/config.rs`, `tor.rs` (bridge torrc, PT resolution), `crates/gt-app/src/main.rs`, ADR 0004, `scripts/fetch-tor.sh` | gt-core protocol, relay |
 | Vault | `crates/gt-store/src/lib.rs`, `crates/gt-app/src/storage.rs`, `docs/PROTOCOL.md` §6 | THREAT_MODEL, ADR 0003 |
 | Relay deployment | `deploy/`, `docs/DEPLOYMENT.md` | gt-core, gt-store |
 | Release packaging / workflow | `scripts/{fetch-tor,build-opentui-videofree,package-release,verify-release}.sh`, `.github/workflows/release.yml`, `THIRD_PARTY_NOTICES.md`, `licenses/`, `docs/releases/` | gt-app UI, protocol |
@@ -164,6 +178,14 @@ instead of reading them whole. For large files, `rg` for the symbol first.
   descriptor, prologue and saved history from the vault (stopping the chat task); it
   requires fresh pairing and a new SAS/safety-code check. Never silently re-pin a
   changed peer key.
+- **Bridges / PTs:** bridge lines are local Tor transport config, not protocol wire
+  changes. Only the bundled `lyrebird` transports (`snowflake`, `obfs4`, `webtunnel`,
+  `meek_lite`, `obfs3`, `obfs2`, `scramblesuit`) are accepted; generated torrc has
+  `UseBridges 1`, `ClientTransportPlugin <used> exec <raw path>` (never quote the
+  exec path for Tor), and `Bridge <line>`; `conjure-client` is not shipped. Bridge
+  lines live in plaintext (CLI/`<data-dir>/bridges.txt`/0600 torrc), are NOT vault-
+  encrypted, and must never be logged. `--snowflake` uses the built-in public
+  Snowflake preset from the pinned bundle; no bridges TUI yet.
 - `PeerHello` allows a non-`.onion` host (needed for `--local` 127.0.0.1); `Invite`
   validates a strict 56-char v3 `.onion` + port + token.
 - **UI strings / localization:** all user-facing strings in `gt-app` (labels, statuses,
@@ -187,11 +209,12 @@ instead of reading them whole. For large files, `rg` for the symbol first.
 - Release artifacts are unsigned and not claimed reproducible; never describe them as
   signed, reproducible, or audited. Default release mode is `OPENTUI_MODE=videofree`
   (no FFmpeg); `OPENTUI_MODE=official` must ship `LICENSE-FFMPEG` +
-  `FFMPEG-SOURCE.md`. Release archives bundle unmodified Tor 0.4.9.18 from pinned
-  tor-expert-bundle 16.0.4; pluggable transports (`lyrebird`/`conjure-client`) are
-  not shipped or wired in. Official artifacts are built on `ubuntu-24.04` (glibc
-  2.39 baseline), not locally; `verify-release.sh` checks packaging only, not
-  security. Release workflow requires notes at `docs/releases/v<version>.md`.
+  `FFMPEG-SOURCE.md`. Release archives bundle unmodified Tor 0.4.9.18 and
+  unmodified `lyrebird` 0.10.0 (with `licenses/tor/lyrebird.txt`) from pinned
+  tor-expert-bundle 16.0.4; `conjure-client` is not shipped. Official artifacts are
+  built on `ubuntu-24.04` (glibc 2.39 baseline), not locally; `verify-release.sh`
+  checks packaging only, not security. Release workflow requires notes at
+  `docs/releases/v<version>.md`.
 - Public onion-only relay for rendezvous; `DEFAULT_RELAY` is a single best-effort
   default onion relay (override with `--relay`/`GUTTERNET_RELAY`; no HA claim).
 
@@ -207,6 +230,11 @@ instead of reading them whole. For large files, `rg` for the symbol first.
   code, invite URI, SAS or invite safety code (Ctrl+Q quits). The invite safety code
   requires explicit confirmation on the first connection (see the invite invariant);
   token rotation and listener timeout after the first connection remain open.
+- Bridges work via CLI/config (`--snowflake`, `--bridge`, `--bridges-file`,
+  auto `<data-dir>/bridges.txt`) with bundled `lyrebird` 0.10.0; there is no bridges
+  TUI panel yet. Bridge lines and torrc are plaintext local state (not vault-encrypted)
+  and never logged; `--snowflake` uses public Snowflake bridges and third-party
+  broker/fronts/STUN. Bridges are not a guarantee of censorship circumvention.
 - Pairing codes, invite tokens, unfinished sessions and the in-memory outbox are never
   persisted; restored chats do not retransmit the outbox.
 - Default public onion relay is deployed and baked in (`DEFAULT_RELAY`); it is a
@@ -214,30 +242,40 @@ instead of reading them whole. For large files, `rg` for the symbol first.
   works in `--local` only with a loopback relay.
 - Self-contained Linux x86_64 release packaging exists for `0.1.0-pre.1`: first
   tagged pre-release intended as `v0.1.0-pre.1`, unsigned and not claimed
-  reproducible. Archives bundle unmodified Tor 0.4.9.18 (tor-expert-bundle 16.0.4,
-  with OpenSSL/libevent libs and geoip) and video-free OpenTUI 0.9.19. Release
-  clients resolve bundled `tor/tor` by default; dev builds still use system `tor`
-  (or `--tor-bin`/`GUTTERNET_TOR_BIN`). Release CI builds on Ubuntu 24.04 (glibc
-  2.39); local packaging check passed on Ubuntu 26.04 (glibc 2.43) with bundled
-  Tor starting and GEOIP parsed (bootstrap reached 10% before local ISP blocked
-  direct Tor). Pluggable transports are not shipped.
-- Tor network egress in the current dev sandbox stalls at 10% bootstrap. A manual
-  two-machine real-Tor E2E run (Snowflake bridges, baked-in default relay) is recorded
-  in GitHub issue #3; it is not automated in CI. Local `--local` E2E (code and invite
-  flows, vault creation/unlock, history, restart reconnect, outbox/reconnect) is now
-  covered by automated tests.
-- No offline store-and-forward, files, groups, multi-device, PQ, Tor client auth, or bridges UI.
-- Real Tor E2E is not automated in CI; `gt-app` has 39 tests (parsing/storage/reset,
-  local outbox/reconnect, invite safety-code gating and rejection, OpenTUI `TestApp`
-  render and 80x24 layout tests, clipboard copy helpers including a headless write,
-  English-render no-Cyrillic checks, and full local UI+backend code-word and invite
-  flows with vault/history/safety-code confirmation/restart reconnect) and
-  `gt-store` has 20. CI runs fmt, clippy and the default test suite on GitHub Actions.
+  reproducible. Archives bundle unmodified Tor 0.4.9.18 and `lyrebird` 0.10.0
+  (tor-expert-bundle 16.0.4, with OpenSSL/libevent libs, geoip and lyrebird notices)
+  and video-free OpenTUI 0.9.19. Release clients resolve bundled `tor/tor` and
+  `tor/pluggable_transports/lyrebird` by default; dev builds still use system `tor`
+  (or `--tor-bin`/`GUTTERNET_TOR_BIN`) and system `lyrebird` unless `--pt-bin`/
+  `GUTTERNET_PT_BIN` is set. Release CI builds on Ubuntu 24.04 (glibc 2.39); local
+  packaging check passed on Ubuntu 26.04 (glibc 2.43) with bundled Tor starting and
+  GEOIP parsed. A local smoke of the bundled `lyrebird` Snowflake transport reached
+  Bootstrapped 100% where direct Tor is blocked. `conjure-client` is not shipped.
+  The published `v0.1.0-pre.1` archive predates this bridge/`lyrebird` packaging;
+  its release notes were not rewritten, and a new release is needed to ship it.
+- Tor network egress in the current dev sandbox stalls at 10% bootstrap on direct
+  Tor; bundled `lyrebird` Snowflake reached 100% in a local smoke. A manual
+  two-machine real-Tor E2E run (separate `snowflake-client`, baked-in default relay)
+  is recorded in GitHub issue #3; it has not been re-run with `--snowflake`, and it
+  is not automated in CI. Local `--local` E2E (code and invite flows, vault
+  creation/unlock, history, restart reconnect, outbox/reconnect) is covered by
+  automated tests.
+- No offline store-and-forward, files, groups, multi-device, PQ, Tor client auth,
+  bridges UI, or `conjure-client`.
+- Real Tor E2E is not automated in CI; `gt-app` has 44 tests (parsing/storage/reset,
+  bridge flag/file resolution, local outbox/reconnect, invite safety-code gating and
+  rejection, OpenTUI `TestApp` render and 80x24 layout tests, clipboard copy helpers
+  including a headless write, English-render no-Cyrillic checks, and full local
+  UI+backend code-word and invite flows with vault/history/safety-code
+  confirmation/restart reconnect), `gt-store` has 20, `gt-tor` has 57 unit tests
+  plus `fake_tor` (6), `mock_socks` (4) and an ignored `real_tor` test. CI runs fmt,
+  clippy and the default test suite on GitHub Actions.
 - GitHub tasks: #1 relay + `DEFAULT_RELAY`, #2 vault wiring, #4 out-of-box
   packaging (self-contained Linux x86_64 release archive, first tagged pre-release
   `v0.1.0-pre.1`), and #6 automated tests, localization and UX are implemented in
-  tree; still open: #3 real Tor E2E automation and bridges, #5 offline mailbox +
-  ratchet. Signed/reproducible builds/attestations, passphrase rekey, config file,
+  tree; #3 has bridge/PT support implemented in tree but stays open for real-Tor E2E
+  automation and a bridges UI; #5 offline mailbox + ratchet remains open.
+  Signed/reproducible builds/attestations, passphrase rekey, config file, bridges UI,
   and non-linux-x64 releases remain unimplemented.
 
 ## Change checklist
@@ -255,7 +293,9 @@ instead of reading them whole. For large files, `rg` for the symbol first.
    changes also update `THIRD_PARTY_NOTICES.md`, `licenses/`, `docs/DEPLOYMENT.md`
    and `docs/ARCHITECTURE.md`.
 4. Do not commit or push unless the user asks. Do not edit `LICENSE` or weaken disclaimers.
-5. Environment quirk: `tor` control wants `AUTHENTICATE <HEX>` without quotes and
-   `Log notice file <path>` without quotes; OpenTUI native archive must match crate version.
+5. Environment quirk: `tor` control wants `AUTHENTICATE <HEX>` without quotes,
+   `Log notice file <path>` without quotes, and `ClientTransportPlugin ... exec <path>`
+   without quotes (Tor does not strip quotes from the exec path; quoted path makes
+   `lyrebird` die immediately). OpenTUI native archive must match crate version.
    Official release artifacts use the Ubuntu 24.04 (glibc 2.39) baseline; locally built
    `dist/` output is not the official artifact.

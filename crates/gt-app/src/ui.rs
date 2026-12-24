@@ -2496,6 +2496,8 @@ mod tests {
             relay: relay.map(|raw| RelayTarget::parse(&raw).unwrap()),
             local: true,
             tor_bin: None,
+            pt_bin: None,
+            bridges: Vec::new(),
             data_dir: data_dir.path().clone(),
             bootstrap_timeout: Duration::from_secs(1),
             ephemeral,

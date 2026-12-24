@@ -12,7 +12,7 @@ mod onion;
 mod socks;
 mod tor;
 
-pub use config::TorConfig;
+pub use config::{DEFAULT_SNOWFLAKE_BRIDGES, TorConfig};
 pub use error::{Result, TorError};
 pub use onion::{ED25519_V3_PREFIX, ONION_VIRTUAL_PORT, OnionService};
 pub use socks::{TorStream, connect_via_socks5};

@@ -44,6 +44,8 @@ jobs:
           env -i HOME="${tmp}" PATH=/nonexistent "${stage}/gutternet-relay" --version
           env -i HOME="${tmp}" PATH=/nonexistent LD_LIBRARY_PATH="${stage}/tor" \
             "${stage}/tor/tor" --version | head -1
+          env -i HOME="${tmp}" PATH=/nonexistent \
+            "${stage}/tor/pluggable_transports/lyrebird" --version | head -1
 
       - uses: actions/upload-artifact@v4
         with:

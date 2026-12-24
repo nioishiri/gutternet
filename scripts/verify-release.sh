@@ -9,6 +9,7 @@ NAME="gutternet-${VERSION}-linux-x64"
 STAGE="${1:-${ROOT}/dist/${NAME}}"
 ARCHIVE="${ROOT}/dist/${NAME}.tar.gz"
 TOR_VERSION="0.4.9.18"
+LYREBIRD_VERSION="0.10.0"
 
 fail() {
   echo "verify-release: $*" >&2
@@ -22,13 +23,15 @@ fail() {
 for required in \
   gutternet gutternet-relay LICENSE README.md README.ru.md THIRD_PARTY_NOTICES.md \
   RELEASE_NOTES.md SHA256SUMS \
-  licenses/tor/GPL-3.0.txt \
-  tor/tor tor/geoip tor/geoip6 tor/libcrypto.so.3 tor/libssl.so.3 tor/libevent-2.1.so.7; do
+  licenses/tor/GPL-3.0.txt licenses/tor/lyrebird.txt \
+  tor/tor tor/geoip tor/geoip6 tor/libcrypto.so.3 tor/libssl.so.3 tor/libevent-2.1.so.7 \
+  tor/pluggable_transports/lyrebird; do
   [[ -f "${STAGE}/${required}" ]] || fail "missing ${required}"
 done
 [[ -x "${STAGE}/gutternet" ]] || fail "gutternet is not executable"
 [[ -x "${STAGE}/gutternet-relay" ]] || fail "gutternet-relay is not executable"
 [[ -x "${STAGE}/tor/tor" ]] || fail "tor/tor is not executable"
+[[ -x "${STAGE}/tor/pluggable_transports/lyrebird" ]] || fail "lyrebird is not executable"
 [[ -s "${STAGE}/tor/geoip" ]] || fail "tor/geoip is empty"
 [[ -s "${STAGE}/tor/geoip6" ]] || fail "tor/geoip6 is empty"
 [[ -d "${STAGE}/licenses/opentui" ]] || fail "missing OpenTUI notices"
@@ -64,6 +67,8 @@ got="$("${STAGE}/gutternet-relay" --version)"
 [[ "${got}" == *" ${VERSION}" ]] || fail "gutternet-relay --version was '${got}'"
 got="$(LD_LIBRARY_PATH="${STAGE}/tor" "${STAGE}/tor/tor" --version | head -1)"
 [[ "${got}" == *"${TOR_VERSION}"* ]] || fail "tor --version was '${got}'"
+got="$("${STAGE}/tor/pluggable_transports/lyrebird" --version | head -1)"
+[[ "${got}" == "lyrebird ${LYREBIRD_VERSION}" ]] || fail "lyrebird --version was '${got}'"
 
 # No binaries may need libopentui, FFmpeg or unresolved shared libraries.
 for bin in gutternet gutternet-relay; do
@@ -75,6 +80,10 @@ done
 if LD_LIBRARY_PATH="${STAGE}/tor" ldd "${STAGE}/tor/tor" 2>&1 | grep -q 'not found'; then
   LD_LIBRARY_PATH="${STAGE}/tor" ldd "${STAGE}/tor/tor" >&2
   fail "tor/tor has unresolved shared libraries"
+fi
+if ldd "${STAGE}/tor/pluggable_transports/lyrebird" 2>&1 | grep -q 'not found'; then
+  ldd "${STAGE}/tor/pluggable_transports/lyrebird" >&2
+  fail "lyrebird has unresolved shared libraries"
 fi
 # The client statically links OpenTUI and only needs glibc runtime libraries.
 unexpected="$(ldd "${STAGE}/gutternet" \
@@ -99,5 +108,7 @@ env -i HOME="${clean_tmp}" PATH="/nonexistent" "${STAGE}/gutternet" --version >/
 env -i HOME="${clean_tmp}" PATH="/nonexistent" "${STAGE}/gutternet-relay" --version >/dev/null
 env -i HOME="${clean_tmp}" PATH="/nonexistent" LD_LIBRARY_PATH="${STAGE}/tor" \
   "${STAGE}/tor/tor" --version >/dev/null
+env -i HOME="${clean_tmp}" PATH="/nonexistent" \
+  "${STAGE}/tor/pluggable_transports/lyrebird" --version >/dev/null
 
-echo "verify-release: OK (${NAME}, Tor ${TOR_VERSION})"
+echo "verify-release: OK (${NAME}, Tor ${TOR_VERSION}, lyrebird ${LYREBIRD_VERSION})"

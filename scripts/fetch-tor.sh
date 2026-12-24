@@ -7,14 +7,16 @@
 #
 # The archive contains the `tor` binary, its shared libraries (OpenSSL and
 # libevent), geoip files, pluggable transports and license notices. GutterNet
-# ships only the Tor runtime, its libraries, geoip files and the notices for
-# those components; pluggable transports are not wired into the app yet.
+# ships the Tor runtime, its libraries, geoip files, the unmodified `lyrebird`
+# pluggable transport (used for Tor bridges) and the notices for those
+# components. `conjure-client` is not shipped.
 #
 # Usage: ./scripts/fetch-tor.sh [--force]
 set -euo pipefail
 
 TOR_BUNDLE_VERSION="16.0.4"
 TOR_VERSION="0.4.9.18"
+LYREBIRD_VERSION="0.10.0"
 ASSET="tor-expert-bundle-linux-x86_64-${TOR_BUNDLE_VERSION}.tar.gz"
 ASSET_SHA256="a5ac5838df392c793e98170ff86b4de01d85e9ac11a6471e5c8b6b60c83fc6c7"
 PRIMARY_URL="https://dist.torproject.org/torbrowser/${TOR_BUNDLE_VERSION}/${ASSET}"
@@ -33,6 +35,7 @@ fi
 marker="${DEST}/VERSION"
 expected_marker="tor ${TOR_VERSION} (tor-expert-bundle ${TOR_BUNDLE_VERSION}, sha256 ${ASSET_SHA256})"
 if [[ "${FORCE}" != "--force" && -f "${marker}" && -x "${DEST}/tor/tor" && -f "${DEST}/tor/geoip" && -f "${DEST}/tor/geoip6" ]] \
+  && [[ -x "${DEST}/tor/pluggable_transports/lyrebird" && -f "${DEST}/licenses/lyrebird.txt" ]] \
   && [[ "$(cat "${marker}")" == "${expected_marker}" ]]; then
   echo "Pinned Tor ${TOR_VERSION} runtime already present in ${DEST} (use --force to re-download)."
   exit 0
@@ -81,9 +84,17 @@ for f in geoip geoip6; do
     exit 1
   fi
 done
+if [[ ! -x "${src_tor_dir}/pluggable_transports/lyrebird" ]]; then
+  echo "Unexpected tor-expert-bundle layout: missing tor/pluggable_transports/lyrebird" >&2
+  exit 1
+fi
+if [[ ! -f "${tmp}/docs/lyrebird.txt" ]]; then
+  echo "Unexpected tor-expert-bundle layout: missing docs/lyrebird.txt" >&2
+  exit 1
+fi
 
 stage="${tmp}/stage"
-mkdir -p "${stage}/tor" "${stage}/licenses"
+mkdir -p "${stage}/tor/pluggable_transports" "${stage}/licenses"
 install -m 0755 "${src_tor_dir}/tor" "${stage}/tor/tor"
 for lib in "${src_tor_dir}"/*.so*; do
   [[ -f "${lib}" ]] || continue
@@ -91,7 +102,9 @@ for lib in "${src_tor_dir}"/*.so*; do
 done
 install -m 0644 "${tmp}/data/geoip" "${stage}/tor/geoip"
 install -m 0644 "${tmp}/data/geoip6" "${stage}/tor/geoip6"
-for doc in tor.txt libevent.txt openssl.txt; do
+install -m 0755 "${src_tor_dir}/pluggable_transports/lyrebird" \
+  "${stage}/tor/pluggable_transports/lyrebird"
+for doc in tor.txt libevent.txt openssl.txt lyrebird.txt; do
   if [[ ! -f "${tmp}/docs/${doc}" ]]; then
     echo "Unexpected tor-expert-bundle layout: missing docs/${doc}" >&2
     exit 1
@@ -105,9 +118,14 @@ if [[ "${version_line}" != *"Tor version ${TOR_VERSION}"* ]]; then
   echo "Unexpected bundled Tor version: ${version_line}" >&2
   exit 1
 fi
+lyrebird_line="$("${stage}/tor/pluggable_transports/lyrebird" --version 2>&1 | head -1)"
+if [[ "${lyrebird_line}" != "lyrebird ${LYREBIRD_VERSION}" ]]; then
+  echo "Unexpected bundled lyrebird version: ${lyrebird_line}" >&2
+  exit 1
+fi
 
 rm -rf "${DEST}"
 mkdir -p "${DEST}"
 cp -a "${stage}/tor" "${stage}/licenses" "${DEST}/"
 printf '%s\n' "${expected_marker}" > "${DEST}/VERSION"
-echo "Tor ${TOR_VERSION} runtime installed to ${DEST} (${version_line})"
+echo "Tor ${TOR_VERSION} runtime installed to ${DEST} (${version_line}; ${lyrebird_line})"
