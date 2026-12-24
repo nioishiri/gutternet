@@ -13,14 +13,15 @@ use zeroize::Zeroize;
 use crate::backend::{BackendConfig, BackendHandle};
 use crate::i18n::{Key, Lang};
 use crate::model::{
-    BackendEvent, ChatMode, ChatPhase, ChatView, NoticeLevel, Passphrase, TorView, UiCommand,
-    VaultView,
+    BackendEvent, ChatMode, ChatPhase, ChatView, NoticeLevel, Passphrase, RekeyEvent, TorView,
+    UiCommand, VaultView,
 };
 use crate::storage::VAULT_FILE_NAME;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Panel {
     Vault,
+    Rekey,
     Welcome,
     Input,
     CodeStatus,
@@ -50,6 +51,16 @@ enum VaultEntry {
     CreateConfirm,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RekeyEntry {
+    /// No text entry active (busy state or transitional state).
+    None,
+    /// Entering the new vault passphrase.
+    New,
+    /// Repeating the new passphrase.
+    Confirm,
+}
+
 struct UiState {
     lang: Lang,
     vault: VaultView,
@@ -58,6 +69,12 @@ struct UiState {
     vault_pending: Option<Passphrase>,
     vault_error: Option<String>,
     vault_path: String,
+    rekey_open: bool,
+    rekey_entry: RekeyEntry,
+    rekey_input: String,
+    rekey_pending: Option<Passphrase>,
+    rekey_error: Option<String>,
+    rekey_busy: bool,
     tor: TorView,
     chats: Vec<ChatView>,
     active_chat: Option<String>,
@@ -87,6 +104,13 @@ struct Widgets {
     vault_secret: Text,
     vault_status: Text,
     vault_footer: Text,
+    rekey_panel: View,
+    rekey_title: Text,
+    rekey_hint: Text,
+    rekey_secret_label: Text,
+    rekey_secret: Text,
+    rekey_status: Text,
+    rekey_footer: Text,
     welcome_panel: View,
     welcome_select: Select,
     welcome_status: Text,
@@ -169,6 +193,12 @@ fn install_ui(
         vault_pending: None,
         vault_error: None,
         vault_path: init.vault_path,
+        rekey_open: false,
+        rekey_entry: RekeyEntry::None,
+        rekey_input: String::new(),
+        rekey_pending: None,
+        rekey_error: None,
+        rekey_busy: false,
         tor: TorView::Starting,
         chats: Vec::new(),
         active_chat: None,
@@ -248,6 +278,28 @@ fn install_ui(
         .child(&vault_secret)
         .child(&vault_status)
         .child(&vault_footer);
+
+    // ---- Vault passphrase change panel (Ctrl+K) ---------------------------
+    let rekey_title = Text::new(&app, lang.tr(Key::RekeyTitle))
+        .fg(theme.accent)
+        .bold();
+    let rekey_hint = Text::new(&app, "")
+        .fg(theme.foreground)
+        .wrap(WrapMode::Word);
+    let rekey_secret_label = Text::new(&app, "").fg(theme.muted);
+    let rekey_secret = Text::new(&app, "").fg(theme.foreground).bold();
+    let rekey_status = Text::new(&app, "").fg(theme.warning);
+    let rekey_footer = Text::new(&app, "").fg(theme.muted);
+    let rekey_panel = View::new(&app)
+        .grow(1.0)
+        .gap(1)
+        .padding_x(2)
+        .child(&rekey_title)
+        .child(&rekey_hint)
+        .child(&rekey_secret_label)
+        .child(&rekey_secret)
+        .child(&rekey_status)
+        .child(&rekey_footer);
 
     // ---- Welcome panel ----------------------------------------------------
     let welcome_title = Text::new(&app, lang.tr(Key::WelcomeTitle))
@@ -537,6 +589,7 @@ fn install_ui(
         .border(BorderStyle::Rounded)
         .border_color(theme.border)
         .child(&vault_panel)
+        .child(&rekey_panel)
         .child(&welcome_panel)
         .child(&input_panel)
         .child(&code_panel)
@@ -582,6 +635,13 @@ fn install_ui(
         vault_secret,
         vault_status,
         vault_footer,
+        rekey_panel,
+        rekey_title,
+        rekey_hint,
+        rekey_secret_label,
+        rekey_secret,
+        rekey_status,
+        rekey_footer,
         welcome_panel,
         welcome_select,
         welcome_status,
@@ -648,11 +708,58 @@ fn install_ui(
                         }
                         VaultView::Initializing => {}
                     }
+                    if !matches!(vault, VaultView::Unlocked { .. }) {
+                        s.rekey_open = false;
+                        s.rekey_entry = RekeyEntry::None;
+                        s.rekey_input.zeroize();
+                        s.rekey_pending = None;
+                        s.rekey_error = None;
+                        s.rekey_busy = false;
+                    }
                 }
                 refresh_ui(&app, &widgets, &state);
             }
             BackendEvent::Tor(tor) => {
                 state.borrow_mut().tor = tor.clone();
+                refresh_ui(&app, &widgets, &state);
+            }
+            BackendEvent::Rekey(event) => {
+                {
+                    let mut s = state.borrow_mut();
+                    match event {
+                        RekeyEvent::Busy => {
+                            s.rekey_open = true;
+                            s.rekey_busy = true;
+                        }
+                        RekeyEvent::Done => {
+                            s.rekey_open = false;
+                            s.rekey_entry = RekeyEntry::None;
+                            s.rekey_input.zeroize();
+                            s.rekey_pending = None;
+                            s.rekey_error = None;
+                            s.rekey_busy = false;
+                        }
+                        RekeyEvent::Unavailable => {
+                            s.rekey_busy = false;
+                            if s.rekey_open {
+                                s.rekey_entry = RekeyEntry::New;
+                                s.rekey_input.zeroize();
+                                s.rekey_pending = None;
+                                s.rekey_error =
+                                    Some(s.lang.tr(Key::RekeyErrorUnavailable).to_string());
+                            }
+                        }
+                        RekeyEvent::Failed(text) => {
+                            s.rekey_busy = false;
+                            if s.rekey_open {
+                                s.rekey_entry = RekeyEntry::New;
+                                s.rekey_input.zeroize();
+                                s.rekey_pending = None;
+                                s.rekey_error = Some(text.clone());
+                            }
+                        }
+                    }
+                }
                 refresh_ui(&app, &widgets, &state);
             }
             BackendEvent::Chats(chats) => {
@@ -714,20 +821,31 @@ fn install_ui(
         }
     });
 
-    // Paste into masked vault passphrase entry.
+    // Paste into masked vault or passphrase-change entry.
     app.on_paste({
         let (app, widgets, state) = (app.clone(), widgets.clone(), state.clone());
         move |_cx, text: &str| {
-            let active = {
+            let target = {
                 let s = state.borrow();
-                s.panel == Panel::Vault && s.vault_entry != VaultEntry::None
+                match s.panel {
+                    Panel::Vault if s.vault_entry != VaultEntry::None => Some(false),
+                    Panel::Rekey if s.rekey_entry != RekeyEntry::None && !s.rekey_busy => {
+                        Some(true)
+                    }
+                    _ => None,
+                }
             };
-            if !active {
+            let Some(is_rekey) = target else {
                 return;
-            }
+            };
             {
                 let mut s = state.borrow_mut();
-                let mut remaining = 256usize.saturating_sub(s.vault_input.chars().count());
+                let input = if is_rekey {
+                    &mut s.rekey_input
+                } else {
+                    &mut s.vault_input
+                };
+                let mut remaining = 256usize.saturating_sub(input.chars().count());
                 for ch in text.chars() {
                     if ch.is_control() {
                         continue;
@@ -735,10 +853,14 @@ fn install_ui(
                     if remaining == 0 {
                         break;
                     }
-                    s.vault_input.push(ch);
+                    input.push(ch);
                     remaining -= 1;
                 }
-                s.vault_error = None;
+                if is_rekey {
+                    s.rekey_error = None;
+                } else {
+                    s.vault_error = None;
+                }
             }
             refresh_ui(&app, &widgets, &state);
         }
@@ -915,10 +1037,18 @@ fn install_ui(
     });
 
     // Ctrl+C copies the secret shown on the active panel. On other panels the
-    // default Ctrl+C behavior is left untouched.
+    // default Ctrl+C behavior is left untouched. Ctrl+K opens the vault
+    // passphrase-change panel before a focused Input widget can consume it.
     app.on_key_capture({
         let (app, widgets, state) = (app.clone(), widgets.clone(), state.clone());
         move |cx, key| {
+            if key.matches("ctrl+k") {
+                if try_open_rekey(&app, &widgets, &state) {
+                    cx.prevent_default();
+                    cx.stop_propagation();
+                }
+                return;
+            }
             if !key.matches("ctrl+c") {
                 return;
             }
@@ -985,6 +1115,50 @@ fn install_ui(
                             }
                             _ => {}
                         }
+                    }
+                }
+                return;
+            }
+            // The passphrase-change panel captures masked entry input as well.
+            if state.borrow().panel == Panel::Rekey {
+                let (entry, busy) = {
+                    let s = state.borrow();
+                    (s.rekey_entry, s.rekey_busy)
+                };
+                if busy {
+                    return;
+                }
+                let plain = !key.modifiers.contains(Modifiers::CTRL)
+                    && !key.modifiers.contains(Modifiers::ALT)
+                    && !key.modifiers.contains(Modifiers::SUPER)
+                    && !matches!(key.kind, opentui::input::KeyEventKind::Release);
+                if plain {
+                    match key.code {
+                        KeyCode::Char(ch) if !ch.is_control() && entry != RekeyEntry::None => {
+                            {
+                                let mut s = state.borrow_mut();
+                                if s.rekey_input.chars().count() < 256 {
+                                    s.rekey_input.push(ch);
+                                }
+                                s.rekey_error = None;
+                            }
+                            refresh_ui(&app, &widgets, &state);
+                        }
+                        KeyCode::Backspace if entry != RekeyEntry::None => {
+                            {
+                                let mut s = state.borrow_mut();
+                                s.rekey_input.pop();
+                                s.rekey_error = None;
+                            }
+                            refresh_ui(&app, &widgets, &state);
+                        }
+                        KeyCode::Enter if entry != RekeyEntry::None => {
+                            submit_rekey_entry(&app, &widgets, &state, &cmd_tx);
+                        }
+                        KeyCode::Escape => {
+                            cancel_rekey(&app, &widgets, &state);
+                        }
+                        _ => {}
                     }
                 }
                 return;
@@ -1243,6 +1417,140 @@ fn cancel_vault_entry(app: &App, widgets: &Widgets, state: &Rc<RefCell<UiState>>
     refresh_ui(app, widgets, state);
 }
 
+/// Opens the passphrase-change panel when the vault is unlocked and persistent.
+/// Returns `false` (and keeps the key available to the focused widget) when the
+/// panel is not allowed in the current state.
+fn try_open_rekey(app: &App, widgets: &Widgets, state: &Rc<RefCell<UiState>>) -> bool {
+    let lang = state.borrow().lang;
+    let mut open = false;
+    let mut unavailable = false;
+    {
+        let mut s = state.borrow_mut();
+        let blocked = matches!(
+            s.panel,
+            Panel::Vault
+                | Panel::Rekey
+                | Panel::Input
+                | Panel::Sas
+                | Panel::SafetyCode
+                | Panel::KeyMismatch
+                | Panel::ResetConfirm
+        );
+        match s.vault {
+            VaultView::Unlocked { persistent: true } if !blocked => {
+                s.rekey_open = true;
+                s.rekey_entry = RekeyEntry::New;
+                s.rekey_input.zeroize();
+                s.rekey_pending = None;
+                s.rekey_error = None;
+                s.rekey_busy = false;
+                open = true;
+            }
+            VaultView::Unlocked { persistent: false } if !blocked => {
+                unavailable = true;
+            }
+            _ => {}
+        }
+    }
+    if open {
+        refresh_ui(app, widgets, state);
+        true
+    } else if unavailable {
+        set_notice(
+            app,
+            widgets,
+            NoticeLevel::Info,
+            lang.tr(Key::RekeyErrorUnavailable).to_string(),
+        );
+        true
+    } else {
+        false
+    }
+}
+
+fn submit_rekey_entry(
+    app: &App,
+    widgets: &Widgets,
+    state: &Rc<RefCell<UiState>>,
+    cmd_tx: &tokio::sync::mpsc::UnboundedSender<UiCommand>,
+) {
+    let lang = state.borrow().lang;
+    let entry = state.borrow().rekey_entry;
+    match entry {
+        RekeyEntry::New => {
+            let value = {
+                let mut s = state.borrow_mut();
+                let value = std::mem::take(&mut s.rekey_input);
+                s.rekey_error = None;
+                value
+            };
+            if value.is_empty() {
+                state.borrow_mut().rekey_error = Some(lang.tr(Key::VaultErrorEmpty).to_string());
+                refresh_ui(app, widgets, state);
+                return;
+            }
+            if value.chars().count() < 8 {
+                state.borrow_mut().rekey_error = Some(lang.tr(Key::VaultErrorTooShort).to_string());
+                refresh_ui(app, widgets, state);
+                return;
+            }
+            {
+                let mut s = state.borrow_mut();
+                s.rekey_pending = Some(Passphrase::new(value));
+                s.rekey_entry = RekeyEntry::Confirm;
+                s.rekey_error = None;
+            }
+            refresh_ui(app, widgets, state);
+        }
+        RekeyEntry::Confirm => {
+            let value = Passphrase::new(std::mem::take(&mut state.borrow_mut().rekey_input));
+            let matches = state
+                .borrow()
+                .rekey_pending
+                .as_ref()
+                .is_some_and(|pending| pending.expose() == value.expose());
+            if !matches {
+                let mut s = state.borrow_mut();
+                s.rekey_pending = None;
+                s.rekey_entry = RekeyEntry::New;
+                s.rekey_input.zeroize();
+                s.rekey_error = Some(lang.tr(Key::VaultErrorMismatch).to_string());
+                drop(s);
+                refresh_ui(app, widgets, state);
+                return;
+            }
+            let passphrase = state.borrow_mut().rekey_pending.take();
+            {
+                let mut s = state.borrow_mut();
+                s.rekey_entry = RekeyEntry::None;
+                s.rekey_input.zeroize();
+                s.rekey_error = None;
+                s.rekey_busy = true;
+            }
+            if let Some(passphrase) = passphrase {
+                let _ = cmd_tx.send(UiCommand::RekeyVault { passphrase });
+            }
+            refresh_ui(app, widgets, state);
+        }
+        RekeyEntry::None => {}
+    }
+}
+
+fn cancel_rekey(app: &App, widgets: &Widgets, state: &Rc<RefCell<UiState>>) {
+    if state.borrow().rekey_busy {
+        return;
+    }
+    {
+        let mut s = state.borrow_mut();
+        s.rekey_open = false;
+        s.rekey_entry = RekeyEntry::None;
+        s.rekey_input.zeroize();
+        s.rekey_pending = None;
+        s.rekey_error = None;
+    }
+    refresh_ui(app, widgets, state);
+}
+
 fn truncate_text(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.to_string();
@@ -1272,6 +1580,11 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
         vault_input,
         vault_error,
         vault_path,
+        rekey_open,
+        rekey_entry,
+        rekey_input,
+        rekey_error,
+        rekey_busy,
         tor,
         chats,
         active_id,
@@ -1287,6 +1600,11 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
             s.vault_input.clone(),
             s.vault_error.clone(),
             s.vault_path.clone(),
+            s.rekey_open,
+            s.rekey_entry,
+            s.rekey_input.clone(),
+            s.rekey_error.clone(),
+            s.rekey_busy,
             s.tor.clone(),
             s.chats.clone(),
             s.active_chat.clone(),
@@ -1354,6 +1672,8 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
         .cloned();
     let desired_panel = if vault_active {
         Panel::Vault
+    } else if rekey_open {
+        Panel::Rekey
     } else {
         match &active {
             None => {
@@ -1388,6 +1708,7 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
     let desired_chat = active.as_ref().map(|c| c.id.clone());
 
     w.vault_panel.visible(desired_panel == Panel::Vault);
+    w.rekey_panel.visible(desired_panel == Panel::Rekey);
     w.welcome_panel.visible(desired_panel == Panel::Welcome);
     w.input_panel.visible(desired_panel == Panel::Input);
     w.code_panel.visible(desired_panel == Panel::CodeStatus);
@@ -1508,6 +1829,57 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
             } else {
                 app.blur();
             }
+        }
+        Panel::Rekey => {
+            let (hint, label, footer): (&str, &str, &str) = if rekey_busy {
+                (
+                    lang.tr(Key::RekeyBusyHint),
+                    "",
+                    lang.tr(Key::RekeyFooterBusy),
+                )
+            } else {
+                match rekey_entry {
+                    RekeyEntry::New | RekeyEntry::None => (
+                        lang.tr(Key::RekeyHintNew),
+                        lang.tr(Key::RekeyLabelNew),
+                        lang.tr(Key::RekeyFooterNew),
+                    ),
+                    RekeyEntry::Confirm => (
+                        lang.tr(Key::RekeyHintConfirm),
+                        lang.tr(Key::RekeyLabelConfirm),
+                        lang.tr(Key::RekeyFooterConfirm),
+                    ),
+                }
+            };
+            w.rekey_title.set_text(lang.tr(Key::RekeyTitle));
+            w.rekey_hint.set_text(hint);
+            w.rekey_footer.set_text(footer);
+            let secret_visible =
+                !rekey_busy && matches!(rekey_entry, RekeyEntry::New | RekeyEntry::Confirm);
+            w.rekey_secret_label.visible(secret_visible);
+            w.rekey_secret.visible(secret_visible);
+            if secret_visible {
+                w.rekey_secret_label.set_text(label);
+                w.rekey_secret
+                    .set_text(format!("{}▌", "•".repeat(rekey_input.chars().count())));
+            } else {
+                w.rekey_secret_label.set_text("");
+                w.rekey_secret.set_text("");
+            }
+            let (status_text, status_color) = if let Some(err) = &rekey_error {
+                (err.clone(), theme.error)
+            } else if rekey_busy {
+                (lang.tr(Key::RekeyBusyStatus).to_string(), theme.warning)
+            } else {
+                let text = match rekey_entry {
+                    RekeyEntry::New | RekeyEntry::None => lang.tr(Key::RekeyStatusNew).to_string(),
+                    RekeyEntry::Confirm => lang.tr(Key::RekeyStatusConfirm).to_string(),
+                };
+                (text, theme.muted)
+            };
+            w.rekey_status.set_text(status_text);
+            w.rekey_status.fg(status_color);
+            app.blur();
         }
         Panel::Chat => {
             if let Some(chat) = &active {
@@ -1694,7 +2066,7 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
                     w.sidebar_select.focus();
                 }
             }
-            Panel::Vault => {}
+            Panel::Vault | Panel::Rekey => {}
         }
     }
 }
@@ -1867,6 +2239,110 @@ mod tests {
         }
         let text = h.text();
         assert!(!text.contains("longenough"));
+    }
+
+    #[test]
+    fn ctrl_k_rekey_validates_masks_and_emits_command() {
+        let mut h = UiHarness::new(Lang::English, VaultView::Unlocked { persistent: true });
+        h.app.press("ctrl+k");
+        let capture = h.app.render();
+        assert_eq!((capture.width, capture.height), (80, 24));
+        let text = capture.text();
+        assert_eq!(text.lines().count(), 24);
+        assert!(text.lines().all(|line| line.chars().count() <= 80));
+        assert!(text.contains("Change vault passphrase"), "{text}");
+        assert!(text.contains("New passphrase:"), "{text}");
+        assert!(text.contains("Ctrl+K rekey"), "{text}");
+        assert!(!has_cyrillic(&text), "{text}");
+
+        // Esc closes the panel without sending anything.
+        h.app.press("escape");
+        assert!(!h.state.borrow().rekey_open);
+        assert_eq!(h.commands().len(), 0);
+        assert!(h.text().contains("Private P2P chat over Tor"));
+
+        // Empty and short passphrases are rejected locally.
+        h.app.press("ctrl+k");
+        h.app.press("enter");
+        assert!(h.text().contains("Enter a passphrase."));
+        h.app.type_text("short");
+        h.app.press("enter");
+        assert!(
+            h.text()
+                .contains("Passphrase must be at least 8 characters.")
+        );
+        assert!(!h.text().contains("short"));
+        assert_eq!(h.commands().len(), 0);
+
+        // A valid new passphrase advances to confirmation and stays masked.
+        h.app.type_text("new-passphrase");
+        h.app.press("enter");
+        let text = h.text();
+        assert!(text.contains("Repeat new passphrase:"));
+        assert!(!text.contains("new-passphrase"));
+        assert!(text.contains("•"));
+
+        // A mismatching confirmation restarts at the new-passphrase prompt.
+        h.app.type_text("different-pass");
+        h.app.press("enter");
+        let text = h.text();
+        assert!(text.contains("Passphrases do not match. Try again."));
+        assert!(!text.contains("different-pass"));
+        assert_eq!(h.commands().len(), 0);
+
+        // Matching confirmation emits one RekeyVault command and shows busy.
+        h.app.type_text("new-passphrase");
+        h.app.press("enter");
+        h.app.type_text("new-passphrase");
+        h.app.press("enter");
+        let commands = h.commands();
+        assert_eq!(commands.len(), 1, "unexpected commands: {commands:?}");
+        match &commands[0] {
+            UiCommand::RekeyVault { passphrase } => {
+                assert_eq!(passphrase.expose(), "new-passphrase");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(h.state.borrow().rekey_busy);
+        let text = h.text();
+        assert!(text.contains("Re-encrypting the vault"), "{text}");
+        assert!(!text.contains("new-passphrase"));
+
+        // Input is ignored while re-encryption runs in the backend.
+        h.app.type_text("ignored");
+        assert_eq!(h.commands().len(), 0);
+
+        // A backend failure keeps the panel open with an error and no secret.
+        h.send(BackendEvent::Rekey(RekeyEvent::Failed(
+            "Failed to change the vault passphrase: boom".into(),
+        )));
+        let text = h.text();
+        assert!(text.contains("Failed to change the vault passphrase: boom"));
+        assert!(!text.contains("new-passphrase"));
+        assert!(!h.state.borrow().rekey_busy);
+        assert!(h.state.borrow().rekey_open);
+
+        // Retrying and receiving Done closes the panel.
+        h.app.type_text("next-passphrase");
+        h.app.press("enter");
+        h.app.type_text("next-passphrase");
+        h.app.press("enter");
+        let commands = h.commands();
+        assert!(
+            matches!(commands.as_slice(), [UiCommand::RekeyVault { passphrase }] if passphrase.expose() == "next-passphrase")
+        );
+        h.send(BackendEvent::Rekey(RekeyEvent::Busy));
+        h.send(BackendEvent::Rekey(RekeyEvent::Done));
+        let text = h.text();
+        assert!(!h.state.borrow().rekey_open);
+        assert!(text.contains("Private P2P chat over Tor"));
+
+        // Ephemeral mode reports that there is no vault to rekey.
+        let mut h = UiHarness::new(Lang::English, VaultView::Unlocked { persistent: false });
+        h.app.press("ctrl+k");
+        assert!(!h.state.borrow().rekey_open);
+        assert!(h.text().contains("Passphrase change is unavailable"));
+        assert_eq!(h.commands().len(), 0);
     }
 
     #[test]
@@ -2227,6 +2703,22 @@ mod tests {
         let text = h.text();
         assert!(text.contains("Repeat the passphrase"));
         assert!(!has_cyrillic(&text), "vault confirm:\n{text}");
+
+        // Vault passphrase change panel.
+        let h = UiHarness::new(Lang::English, VaultView::Unlocked { persistent: true });
+        h.app.press("ctrl+k");
+        let text = h.text();
+        assert!(text.contains("Change vault passphrase"));
+        assert!(!has_cyrillic(&text), "rekey:\n{text}");
+        h.app.type_text("new-passphrase");
+        h.app.press("enter");
+        let text = h.text();
+        assert!(text.contains("Repeat new passphrase"));
+        assert!(!has_cyrillic(&text), "rekey confirm:\n{text}");
+        h.app.press("enter");
+        let text = h.text();
+        assert!(text.contains("Passphrases do not match"));
+        assert!(!has_cyrillic(&text), "rekey error:\n{text}");
 
         // Locked vault.
         let h = UiHarness::new(Lang::English, VaultView::Initializing);
@@ -2734,6 +3226,202 @@ mod tests {
             "vault was not unlocked: {}",
             app.render_text()
         );
+    }
+
+    #[test]
+    fn local_rekey_changes_passphrase_and_preserves_saved_contact_and_history() {
+        let dir_a = TempDataDir::new("rekey-a");
+        let dir_b = TempDataDir::new("rekey-b");
+        let old_pass_a = "passphrase-a";
+        let new_pass_a = "passphrase-a-new";
+        let pass_b = "passphrase-b";
+        let config_a = local_config(&dir_a, None, false, true, Lang::English);
+        let config_b = local_config(&dir_b, None, false, true, Lang::English);
+
+        let mut a = FullApp::start(config_a.clone(), VaultView::Initializing);
+        let mut b = FullApp::start(config_b.clone(), VaultView::Initializing);
+        create_vault_and_wait(&a, &dir_a, old_pass_a);
+        create_vault_and_wait(&b, &dir_b, pass_b);
+
+        // A hosts an invite; B imports it.
+        a.app.press("down");
+        a.app.press("down");
+        a.app.press("enter");
+        assert!(
+            a.wait_for(Duration::from_secs(8), |s| has_chat(s, |c| c
+                .invite
+                .is_some()
+                && c.phase == ChatPhase::WaitingPeer)),
+            "A did not publish an invite: {}",
+            a.render_text()
+        );
+        let invite = a.state.borrow().chats[0]
+            .invite
+            .clone()
+            .expect("invite URI");
+        b.app.press("down");
+        b.app.press("down");
+        b.app.press("down");
+        b.app.press("enter");
+        b.app.type_text(&invite);
+        b.app.press("enter");
+
+        // Both peers confirm the invite safety code.
+        assert!(
+            a.wait_for(Duration::from_secs(8), |s| has_chat(s, |c| c.phase
+                == ChatPhase::AwaitingSafetyCode
+                && c.safety_code.is_some())),
+            "A did not reach the invite safety-code prompt: {}",
+            a.render_text()
+        );
+        assert!(
+            b.wait_for(Duration::from_secs(8), |s| has_chat(s, |c| c.phase
+                == ChatPhase::AwaitingSafetyCode
+                && c.safety_code.is_some())),
+            "B did not reach the invite safety-code prompt: {}",
+            b.render_text()
+        );
+        a.app.press("enter");
+        b.app.press("enter");
+        assert!(
+            a.wait_for(Duration::from_secs(8), |s| has_chat(s, |c| c.phase
+                == ChatPhase::Online)),
+            "A did not come online: {}",
+            a.render_text()
+        );
+        assert!(
+            b.wait_for(Duration::from_secs(8), |s| has_chat(s, |c| c.phase
+                == ChatPhase::Online)),
+            "B did not come online: {}",
+            b.render_text()
+        );
+
+        // B sends a message that ends up in A's saved history.
+        b.app.type_text("before rekey");
+        b.app.press("enter");
+        assert!(
+            a.wait_for(Duration::from_secs(8), |s| has_chat(s, |c| c
+                .messages
+                .iter()
+                .any(|m| !m.outgoing && m.body == "before rekey"))),
+            "A did not receive the pre-rekey message: {}",
+            a.render_text()
+        );
+        assert!(
+            b.wait_for(Duration::from_secs(8), |s| has_chat(s, |c| c
+                .messages
+                .iter()
+                .any(|m| m.outgoing
+                    && m.body == "before rekey"
+                    && m.status == Some(DeliveryStatus::Delivered)))),
+            "B did not get the acknowledgement: {}",
+            b.render_text()
+        );
+
+        // A changes its vault passphrase via Ctrl+K.
+        a.app.press("ctrl+k");
+        let text = a.render_text();
+        assert!(text.contains("Change vault passphrase"), "{text}");
+        a.app.type_text(new_pass_a);
+        a.app.press("enter");
+        assert!(a.render_text().contains("Repeat new passphrase"));
+        a.app.type_text(new_pass_a);
+        a.app.press("enter");
+        assert!(
+            a.wait_for(Duration::from_secs(20), |s| {
+                s.vault == VaultView::Unlocked { persistent: true }
+                    && !s.rekey_open
+                    && !s.rekey_busy
+            }),
+            "rekey did not finish: {}",
+            a.render_text()
+        );
+        assert!(
+            a.render_text().contains("Vault passphrase changed."),
+            "success notice missing: {}",
+            a.render_text()
+        );
+
+        // The rekeyed file keeps the saved contact/history and rejects the old
+        // passphrase while opening with the new one.
+        let path = dir_a.path().join(VAULT_FILE_NAME);
+        assert!(gt_store::unlock::<crate::storage::AppState>(&path, old_pass_a).is_err());
+        let (_vault, state) = gt_store::unlock::<crate::storage::AppState>(&path, new_pass_a)
+            .expect("rekeyed vault must open with the new passphrase");
+        assert_eq!(state.chats.len(), 1);
+        assert!(
+            state.chats[0]
+                .messages
+                .iter()
+                .any(|m| m.body == "before rekey"),
+            "history missing from the rekeyed vault: {:?}",
+            state.chats[0].messages
+        );
+
+        a.stop();
+        b.stop();
+        drop(a);
+        drop(b);
+
+        // Restart both: A must reject the old passphrase and accept the new one.
+        let mut a = FullApp::start(config_a, VaultView::Initializing);
+        let mut b = FullApp::start(config_b, VaultView::Initializing);
+        assert!(
+            a.wait_for(Duration::from_secs(5), |s| {
+                s.vault == VaultView::Locked && s.vault_entry == VaultEntry::Unlock
+            }),
+            "locked vault prompt did not appear: {}",
+            a.render_text()
+        );
+        a.app.type_text(old_pass_a);
+        a.app.press("enter");
+        assert!(
+            a.wait_for(Duration::from_secs(20), |s| {
+                s.vault == VaultView::Locked
+                    && s.vault_entry == VaultEntry::Unlock
+                    && s.vault_error.is_some()
+            }),
+            "old passphrase must not unlock the rekeyed vault: {}",
+            a.render_text()
+        );
+        assert!(
+            a.render_text()
+                .contains("Wrong passphrase or corrupted vault."),
+            "unexpected error: {}",
+            a.render_text()
+        );
+        a.app.type_text(new_pass_a);
+        a.app.press("enter");
+        assert!(
+            a.wait_for(Duration::from_secs(20), |s| {
+                s.vault == VaultView::Unlocked { persistent: true }
+            }),
+            "new passphrase did not unlock the vault: {}",
+            a.render_text()
+        );
+        unlock_vault_and_wait(&b, pass_b);
+
+        // Saved contacts reconnect and the pre-rekey history is restored.
+        assert!(
+            a.wait_for(Duration::from_secs(12), |s| has_chat(s, |c| c.phase
+                == ChatPhase::Online)),
+            "A saved contact did not reconnect: {}",
+            a.render_text()
+        );
+        assert!(
+            b.wait_for(Duration::from_secs(12), |s| has_chat(s, |c| c.phase
+                == ChatPhase::Online)),
+            "B saved contact did not reconnect: {}",
+            b.render_text()
+        );
+        a.app.press("ctrl+l");
+        a.app.press("enter");
+        let text_a = a.render_text();
+        assert!(text_a.contains("Peer: before rekey"), "A chat:\n{text_a}");
+        assert!(!has_cyrillic(&text_a), "A chat:\n{text_a}");
+
+        a.stop();
+        b.stop();
     }
 
     #[test]

@@ -28,7 +28,7 @@ use gt_tor::{SystemTor, TorConfig};
 use crate::i18n::{Key, Lang};
 use crate::model::{
     BackendEvent, ChatMode, ChatPhase, ChatView, DeliveryStatus, MessageView, NoticeLevel,
-    Passphrase, TorView, UiCommand, VaultView,
+    Passphrase, RekeyEvent, TorView, UiCommand, VaultView,
 };
 use crate::net::{BoxStream, Net, RelayTarget};
 use crate::storage::{AppState, ContactInfo, SavedChat, SavedOnion, SavedRole, VAULT_FILE_NAME};
@@ -378,6 +378,7 @@ impl Backend {
             UiCommand::ResetContact { chat_id } => self.cmd_reset_contact(&chat_id),
             UiCommand::UnlockVault { passphrase } => self.cmd_unlock_vault(passphrase).await,
             UiCommand::CreateVault { passphrase } => self.cmd_create_vault(passphrase).await,
+            UiCommand::RekeyVault { passphrase } => self.cmd_rekey_vault(passphrase).await,
             UiCommand::UseEphemeral => self.cmd_use_ephemeral(),
         }
         false
@@ -529,6 +530,60 @@ impl Backend {
                     self.lang().vault_create_error(&err.to_string()),
                 );
                 send_event(&self.proxy, BackendEvent::Vault(VaultView::Setup));
+            }
+        }
+    }
+
+    async fn cmd_rekey_vault(&mut self, passphrase: Passphrase) {
+        if self.vault_busy {
+            send_event(&self.proxy, BackendEvent::Rekey(RekeyEvent::Unavailable));
+            return;
+        }
+        let (mut vault, state) =
+            match std::mem::replace(&mut self.vault, VaultRuntime::Locked { exists: true }) {
+                VaultRuntime::Unlocked { vault, state } => (vault, state),
+                other => {
+                    self.vault = other;
+                    send_event(&self.proxy, BackendEvent::Rekey(RekeyEvent::Unavailable));
+                    self.notice(
+                        NoticeLevel::Error,
+                        self.lang().tr(Key::NoticeVaultRekeyUnavailable),
+                    );
+                    return;
+                }
+            };
+        self.vault_busy = true;
+        send_event(&self.proxy, BackendEvent::Rekey(RekeyEvent::Busy));
+        let lang = self.lang();
+        let result =
+            tokio::task::spawn_blocking(move || -> (Vault, AppState, gt_store::Result<()>) {
+                let outcome = vault.rekey(passphrase.expose(), &state);
+                (vault, state, outcome)
+            })
+            .await;
+        self.vault_busy = false;
+        match result {
+            Ok((vault, state, Ok(()))) => {
+                self.vault = VaultRuntime::Unlocked { vault, state };
+                send_event(&self.proxy, BackendEvent::Rekey(RekeyEvent::Done));
+                self.notice(NoticeLevel::Info, lang.tr(Key::NoticeVaultRekeyed));
+            }
+            Ok((vault, state, Err(err))) => {
+                self.vault = VaultRuntime::Unlocked { vault, state };
+                let text = lang.vault_rekey_error(&format!("{err:#}"));
+                send_event(&self.proxy, BackendEvent::Rekey(RekeyEvent::Failed(text)));
+            }
+            Err(err) => {
+                // The closing thread may or may not have rewritten the vault;
+                // require an explicit unlock rather than trusting either key.
+                send_event(
+                    &self.proxy,
+                    BackendEvent::Rekey(RekeyEvent::Failed(
+                        lang.vault_rekey_error(&err.to_string()),
+                    )),
+                );
+                send_event(&self.proxy, BackendEvent::Vault(VaultView::Locked));
+                self.notice(NoticeLevel::Error, lang.vault_rekey_error(&err.to_string()));
             }
         }
     }

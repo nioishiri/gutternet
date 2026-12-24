@@ -128,6 +128,13 @@ impl Lang {
         }
     }
 
+    pub fn vault_rekey_error(self, err: &str) -> String {
+        match self {
+            Self::Russian => format!("Не удалось сменить пароль хранилища: {err}"),
+            Self::English => format!("Failed to change the vault passphrase: {err}"),
+        }
+    }
+
     pub fn skipped_saved_chat(self, id: &str, err: &str) -> String {
         match self {
             Self::Russian => format!("Пропущен сохранённый чат {id}: {err}"),
@@ -365,8 +372,8 @@ catalog! {
         " Ready. Tor starts automatically.",
     ),
     HelpText => (
-        " Ctrl+Q выход · Ctrl+N меню · Ctrl+L чаты · Ctrl+I ввод",
-        " Ctrl+Q quit · Ctrl+N menu · Ctrl+L chats · Ctrl+I input",
+        " Ctrl+Q выход · Ctrl+N меню · Ctrl+L чаты · Ctrl+I ввод · Ctrl+K пароль",
+        " Ctrl+Q quit · Ctrl+N menu · Ctrl+L chats · Ctrl+I input · Ctrl+K rekey",
     ),
 
     // Vault panel.
@@ -441,6 +448,39 @@ catalog! {
     VaultErrorMismatch => (
         "Пароли не совпадают. Попробуйте снова.",
         "Passphrases do not match. Try again.",
+    ),
+
+    // Vault passphrase change (Ctrl+K).
+    RekeyTitle => ("Смена пароля хранилища", "Change vault passphrase"),
+    RekeyHintNew => (
+        "Введите новый пароль от vault.json.enc (минимум 8 символов). Контакты, пины и история будут перешифрованы; старый пароль перестанет открывать этот файл.",
+        "Enter a new passphrase for vault.json.enc (at least 8 characters). Contacts, pins and history will be re-encrypted; the old passphrase will no longer open this file.",
+    ),
+    RekeyLabelNew => ("Новый пароль:", "New passphrase:"),
+    RekeyFooterNew => (
+        "Enter — продолжить • Esc — отмена • Ctrl+Q — выход",
+        "Enter — continue • Esc — cancel • Ctrl+Q — quit",
+    ),
+    RekeyStatusNew => ("Минимум 8 символов", "At least 8 characters"),
+    RekeyHintConfirm => (
+        "Повторите новый пароль, чтобы исключить опечатку.",
+        "Repeat the new passphrase to rule out a typo.",
+    ),
+    RekeyLabelConfirm => ("Повторите новый пароль:", "Repeat new passphrase:"),
+    RekeyFooterConfirm => (
+        "Enter — сменить пароль • Esc — отмена • Ctrl+Q — выход",
+        "Enter — change passphrase • Esc — cancel • Ctrl+Q — quit",
+    ),
+    RekeyStatusConfirm => ("Повторите новый пароль", "Repeat the new passphrase"),
+    RekeyBusyHint => (
+        "Идёт перешифровка хранилища с новым ключом Argon2id…",
+        "Re-encrypting the vault with the new Argon2id key…",
+    ),
+    RekeyBusyStatus => ("Перешифровка…", "Re-encrypting…"),
+    RekeyFooterBusy => ("Ctrl+Q — выход", "Ctrl+Q — quit"),
+    RekeyErrorUnavailable => (
+        "Смена пароля недоступна: хранилище не разблокировано или занято.",
+        "Passphrase change is unavailable: the vault is not unlocked or is busy.",
     ),
 
     // Welcome panel.
@@ -626,6 +666,14 @@ catalog! {
         "Wrong passphrase or corrupted vault.",
     ),
     NoticeVaultCreated => ("Хранилище создано.", "Vault created."),
+    NoticeVaultRekeyed => (
+        "Пароль хранилища изменён.",
+        "Vault passphrase changed.",
+    ),
+    NoticeVaultRekeyUnavailable => (
+        "Смена пароля недоступна: хранилище не разблокировано.",
+        "Passphrase change is unavailable: the vault is not unlocked.",
+    ),
     RelayNotConfiguredCode => (
         "Rendezvous-relay не настроен. Запустите с --relay <onion[:port]> или используйте приглашение.",
         "Rendezvous relay is not configured. Run with --relay <onion[:port]> or use an invite.",
@@ -779,6 +827,7 @@ mod tests {
             en.tor_not_ready("Action"),
             en.vault_open_error("err"),
             en.vault_create_error("err"),
+            en.vault_rekey_error("err"),
             en.skipped_saved_chat("id", "err"),
             en.tor_not_started("err"),
             en.save_contact_error("err"),

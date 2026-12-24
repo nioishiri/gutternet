@@ -19,8 +19,8 @@ when your task needs them. Do not read every document in `docs/` up front.
   via CLI/config (`--snowflake`, `--bridge`, `--bridges-file`,
   `<data-dir>/bridges.txt`) using the unmodified bundled `lyrebird` 0.10.0 from the
   pinned expert bundle (Snowflake, obfs4, WebTunnel, meek_lite); there is no bridges
-  TUI panel and no `conjure-client`. Passphrase rekey and automated real-Tor E2E in
-  CI are still missing.
+  TUI panel and no `conjure-client`. Vault passphrase rekey works from the unlocked
+  UI (`Ctrl+K`); automated real-Tor E2E in CI is still missing.
 - **Stack:** Rust (edition 2024, MSRV 1.88), official OpenTUI 0.9.19 Rust crates
   (native Zig renderer, no JavaScript; release archives build it video-free),
   isolated C Tor child process (system `tor` in dev; bundled unmodified Tor
@@ -105,15 +105,16 @@ crates/
     RelayServer, client_join, RelayConn, framing helpers
   gt-store/   encrypted local vault container + unlocked session API. Entry: src/lib.rs
     encrypt_bytes/decrypt_bytes, save_encrypted/load_encrypted, save_json_atomic/load_json,
-    create/unlock/Vault::{path,save} (Argon2id once, cached key + fresh nonce per save)
+    create/unlock/Vault::{path,save,rekey} (Argon2id once, cached key + fresh nonce per save;
+    rekey rotates salt/key with retained Argon2 params)
   gt-app/     binary `gutternet`: OpenTUI frontend + async backend + vault integration
     main.rs      CLI (--relay, --local, --tor-bin, --pt-bin, --snowflake, --bridge, --bridges-file, --data-dir, --bootstrap-timeout-secs, --ephemeral, --history, --lang)
     i18n.rs      Russian/English string catalog, dynamic status/notice formatters
-    ui.rs        OpenTUI widgets, panels, key handling, vault setup/unlock prompts, SAS and invite safety-code confirmation panels, key-mismatch reset/confirmation panels, Ctrl+C clipboard copy, ChatView rendering
-    backend.rs   actor: Tor startup (including bridge config), vault lifecycle, restore/reconnect, per-chat tasks, SAS/invite safety-code gates, key-mismatch reset, direct supervisor
+    ui.rs        OpenTUI widgets, panels, key handling, vault setup/unlock prompts, Ctrl+K vault passphrase-change panel, SAS and invite safety-code confirmation panels, key-mismatch reset/confirmation panels, Ctrl+C clipboard copy, ChatView rendering
+    backend.rs   actor: Tor startup (including bridge config), vault lifecycle (unlock/create/rekey), restore/reconnect, per-chat tasks, SAS/invite safety-code gates, key-mismatch reset, direct supervisor
     storage.rs   versioned AppState/SavedChat JSON payload, validation, restore views, ContactInfo
     net.rs       Net::{Tor,Local}, RelayTarget parsing, BoxStream transport abstraction
-    model.rs     UiCommand, BackendEvent, ChatView, ChatPhase, DeliveryStatus, VaultView
+    model.rs     UiCommand, BackendEvent, RekeyEvent, ChatView, ChatPhase, DeliveryStatus, VaultView
 docs/         PROTOCOL.md, ARCHITECTURE.md, THREAT_MODEL.md, ROADMAP.md, DEPLOYMENT.md, adr/ (incl. 0004 bridges/PT), ...
 deploy/       systemd unit + torrc snippet + relay deployment steps
 scripts/      fetch-opentui.sh, fetch-tor.sh (Tor + lyrebird), build-opentui-videofree.sh,
@@ -171,7 +172,11 @@ instead of reading them whole. For large files, `rg` for the symbol first.
   reconnects and saved-contact restores rely on the pinned key and do not prompt again.
 - Vault: `<data-dir>/vault.json.enc`, `GTVAULT1` format unchanged; `gt_store::create`/`unlock`
   run Argon2id once and `Vault::save` reuses the cached key with a fresh 24-byte nonce.
-  Never persist pairing codes, invite tokens, unfinished pairing sessions or the outbox.
+  `Vault::rekey` (Ctrl+K in the unlocked persistent vault) keeps the format and header
+  Argon2 parameters, uses a fresh salt/key and nonce, writes atomically and updates the
+  session only on success; no old passphrase re-entry; unavailable in `--ephemeral`;
+  old file copies/backups are not erased. Never persist pairing codes, invite tokens,
+  unfinished pairing sessions or the outbox.
   Verified contacts restore on unlock and reconnect without relay/code/token/`AUTH`;
   changed peer keys are rejected across restarts (`IdentityMismatch`). Only an explicit
   two-step user-confirmed reset removes the saved contact, pin, per-chat keys, onion
@@ -224,12 +229,15 @@ instead of reading them whole. For large files, `rg` for the symbol first.
   in `<data-dir>/vault.json.enc`; `--ephemeral` keeps everything in memory. A changed
   peer key is rejected and can only be cleared via the explicit two-step reset UI
   (deletes the saved contact/pin/keys/onion descriptor/history, then requires fresh
-  pairing and SAS/safety-code check). Still missing: passphrase rekey/change.
+  pairing and SAS/safety-code check). Passphrase change works via Ctrl+K in the
+  unlocked persistent vault (new passphrase twice, masked, atomic re-encryption with
+  a fresh salt/key and retained Argon2 params; unavailable in `--ephemeral`).
 - UI is localized: Russian (default) and English (`--lang` / `GUTTERNET_LANG`).
-  The vault setup panel is laid out to fit 80x24; Ctrl+C copies the shown pairing
-  code, invite URI, SAS or invite safety code (Ctrl+Q quits). The invite safety code
-  requires explicit confirmation on the first connection (see the invite invariant);
-  token rotation and listener timeout after the first connection remain open.
+  The vault setup/rekey panels are laid out to fit 80x24; Ctrl+C copies the shown
+  pairing code, invite URI, SAS or invite safety code, Ctrl+K opens vault passphrase
+  change, and Ctrl+Q quits. The invite safety code requires explicit confirmation on
+  the first connection (see the invite invariant); token rotation and listener timeout
+  after the first connection remain open.
 - Bridges work via CLI/config (`--snowflake`, `--bridge`, `--bridges-file`,
   auto `<data-dir>/bridges.txt`) with bundled `lyrebird` 0.10.0; there is no bridges
   TUI panel yet. Bridge lines and torrc are plaintext local state (not vault-encrypted)
@@ -258,16 +266,17 @@ instead of reading them whole. For large files, `rg` for the symbol first.
   two-machine real-Tor E2E run (separate `snowflake-client`, baked-in default relay)
   is recorded in GitHub issue #3; it has not been re-run with `--snowflake`, and it
   is not automated in CI. Local `--local` E2E (code and invite flows, vault
-  creation/unlock, history, restart reconnect, outbox/reconnect) is covered by
-  automated tests.
+  creation/unlock, history, passphrase change with old-passphrase rejection after
+  restart, restart reconnect, outbox/reconnect) is covered by automated tests.
 - No offline store-and-forward, files, groups, multi-device, PQ, Tor client auth,
   bridges UI, or `conjure-client`.
-- Real Tor E2E is not automated in CI; `gt-app` has 44 tests (parsing/storage/reset,
+- Real Tor E2E is not automated in CI; `gt-app` has 46 tests (parsing/storage/reset,
   bridge flag/file resolution, local outbox/reconnect, invite safety-code gating and
-  rejection, OpenTUI `TestApp` render and 80x24 layout tests, clipboard copy helpers
-  including a headless write, English-render no-Cyrillic checks, and full local
-  UI+backend code-word and invite flows with vault/history/safety-code
-  confirmation/restart reconnect), `gt-store` has 20, `gt-tor` has 57 unit tests
+  rejection, OpenTUI `TestApp` render and 80x24 layout tests, Ctrl+K rekey
+  validation/masking/busy/failure/ephemeral flows, clipboard copy helpers including a
+  headless write, English-render no-Cyrillic checks, and full local UI+backend
+  code-word and invite flows with vault/history/safety-code confirmation/rekey
+  persistence/restart reconnect), `gt-store` has 22, `gt-tor` has 57 unit tests
   plus `fake_tor` (6), `mock_socks` (4) and an ignored `real_tor` test. CI runs fmt,
   clippy and the default test suite on GitHub Actions.
 - GitHub tasks: #1 relay + `DEFAULT_RELAY`, #2 vault wiring, #4 out-of-box
@@ -275,8 +284,8 @@ instead of reading them whole. For large files, `rg` for the symbol first.
   `v0.1.0-pre.1`), and #6 automated tests, localization and UX are implemented in
   tree; #3 has bridge/PT support implemented in tree but stays open for real-Tor E2E
   automation and a bridges UI; #5 offline mailbox + ratchet remains open.
-  Signed/reproducible builds/attestations, passphrase rekey, config file, bridges UI,
-  and non-linux-x64 releases remain unimplemented.
+  Signed/reproducible builds/attestations, config file, bridges UI, and
+  non-linux-x64 releases remain unimplemented.
 
 ## Change checklist
 

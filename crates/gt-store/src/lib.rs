@@ -418,6 +418,39 @@ impl Vault {
         )?;
         atomic_write(&self.path, &blob)
     }
+
+    /// Re-encrypts `value` under `new_passphrase` with a fresh random salt and
+    /// nonce, keeping the `GTVAULT1` format and the Argon2 parameters from the
+    /// current vault header. The vault file is rewritten atomically; the cached
+    /// salt and key are replaced only after the write succeeds, so a failed
+    /// rekey leaves both the file and this session unchanged.
+    pub fn rekey<T: Serialize>(&mut self, new_passphrase: &str, value: &T) -> Result<()> {
+        let mut rng = OsRng;
+        let mut salt = [0u8; SALT_LEN];
+        rng.fill_bytes(&mut salt);
+
+        let key = derive_key(
+            new_passphrase,
+            &salt,
+            self.m_cost_kib,
+            self.t_cost,
+            self.p_cost,
+        )?;
+        let json = Zeroizing::new(serde_json::to_vec(value)?);
+        let blob = encrypt_with_key(
+            &json[..],
+            &key,
+            &salt,
+            self.m_cost_kib,
+            self.t_cost,
+            self.p_cost,
+        )?;
+        atomic_write(&self.path, &blob)?;
+
+        self.salt = salt;
+        self.key = key;
+        Ok(())
+    }
 }
 
 fn create_with_params<T: Serialize>(

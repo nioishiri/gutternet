@@ -58,6 +58,8 @@ pub enum UiCommand {
     UnlockVault { passphrase: Passphrase },
     /// Create a new encrypted local vault with the given passphrase.
     CreateVault { passphrase: Passphrase },
+    /// Change the passphrase of the unlocked vault, re-encrypting its contents.
+    RekeyVault { passphrase: Passphrase },
     /// Continue without reading or writing a vault (ephemeral mode).
     UseEphemeral,
     /// Stop all tasks and the managed Tor process.
@@ -69,12 +71,29 @@ pub enum UiCommand {
 pub enum BackendEvent {
     Vault(VaultView),
     Tor(TorView),
+    /// Progress of an in-flight vault passphrase change.
+    Rekey(RekeyEvent),
     /// Full snapshot of all chats, in display order.
     Chats(Vec<ChatView>),
     Notice {
         level: NoticeLevel,
         text: String,
     },
+}
+
+/// Lifecycle of a vault passphrase change requested by the UI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RekeyEvent {
+    /// Re-encryption is running in a blocking thread.
+    Busy,
+    /// The passphrase was changed; the vault session uses the new key.
+    Done,
+    /// Passphrase change was rejected (for example, in ephemeral mode or while
+    /// another vault operation is running).
+    Unavailable,
+    /// Re-encryption failed; the vault file and session are unchanged (or, if
+    /// the worker thread did not return, the vault was relocked).
+    Failed(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

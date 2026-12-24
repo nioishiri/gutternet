@@ -567,6 +567,163 @@ fn vault_save_reuses_salt_changes_nonce_and_ciphertext() {
 }
 
 #[test]
+fn vault_rekey_changes_passphrase_salt_and_keeps_data_and_params() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("session.vault");
+    let old_passphrase = "old-vault-passphrase";
+    let new_passphrase = "new-vault-passphrase";
+    let state = AppStateFixture::sample();
+
+    let mut vault = create_fast(&path, old_passphrase, &state);
+    let old_key = *vault.key;
+    let before = fs::read(&path).expect("read initial vault");
+
+    let mut updated = state.clone();
+    updated.version = 2;
+    updated.display_name = "Новое имя".to_owned();
+    updated.peers.push("peer-onion-3".to_owned());
+
+    vault.rekey(new_passphrase, &updated).expect("rekey");
+
+    assert_ne!(*vault.key, old_key, "rekey must derive a new key");
+    assert_eq!(
+        vault.m_cost_kib, TEST_M_COST_KIB,
+        "rekey must keep the header parameters"
+    );
+    assert_eq!(vault.t_cost, TEST_T_COST);
+    assert_eq!(vault.p_cost, TEST_P_COST);
+
+    let after = fs::read(&path).expect("read rekeyed vault");
+    assert_eq!(&after[..8], VAULT_MAGIC);
+    assert_ne!(
+        before[SALT_OFFSET..SALT_OFFSET + SALT_LEN],
+        after[SALT_OFFSET..SALT_OFFSET + SALT_LEN],
+        "rekey must generate a fresh salt"
+    );
+    assert_eq!(
+        before[M_COST_OFFSET..NONCE_OFFSET],
+        after[M_COST_OFFSET..NONCE_OFFSET],
+        "rekey must preserve the Argon2 parameters"
+    );
+    assert_ne!(
+        before[NONCE_OFFSET..NONCE_OFFSET + NONCE_LEN],
+        after[NONCE_OFFSET..NONCE_OFFSET + NONCE_LEN],
+        "rekey must use a fresh nonce"
+    );
+    assert_ne!(
+        before[HEADER_LEN..],
+        after[HEADER_LEN..],
+        "rekey must re-encrypt the ciphertext"
+    );
+    let raw_text = String::from_utf8_lossy(&after);
+    assert!(!raw_text.contains("Новое имя"));
+    assert!(!raw_text.contains("display_name"));
+
+    assert!(matches!(
+        unlock::<AppStateFixture>(&path, old_passphrase),
+        Err(StoreError::Crypto)
+    ));
+    assert!(matches!(
+        load_encrypted::<AppStateFixture>(&path, old_passphrase),
+        Err(StoreError::Crypto)
+    ));
+    let (reopened, loaded): (Vault, AppStateFixture) =
+        unlock(&path, new_passphrase).expect("unlock after rekey");
+    assert_eq!(loaded, updated);
+    assert_eq!(reopened.path(), path.as_path());
+
+    // The rekeyed session saves with the new key and remains uninterruptible by
+    // the old passphrase.
+    let mut again = updated.clone();
+    again.version = 3;
+    vault.save(&again).expect("save from rekeyed session");
+    let loaded: AppStateFixture = load_encrypted(&path, new_passphrase).expect("load after save");
+    assert_eq!(loaded, again);
+    assert!(matches!(
+        unlock::<AppStateFixture>(&path, old_passphrase),
+        Err(StoreError::Crypto)
+    ));
+
+    // Rekeying to the same passphrase still rotates salt, nonce and ciphertext.
+    let before_same = fs::read(&path).expect("read before same-passphrase rekey");
+    vault
+        .rekey(new_passphrase, &again)
+        .expect("rekey to same passphrase");
+    let after_same = fs::read(&path).expect("read after same-passphrase rekey");
+    assert_ne!(
+        before_same[SALT_OFFSET..SALT_OFFSET + SALT_LEN],
+        after_same[SALT_OFFSET..SALT_OFFSET + SALT_LEN]
+    );
+    assert_ne!(
+        before_same[NONCE_OFFSET..NONCE_OFFSET + NONCE_LEN],
+        after_same[NONCE_OFFSET..NONCE_OFFSET + NONCE_LEN]
+    );
+    assert_ne!(before_same[HEADER_LEN..], after_same[HEADER_LEN..]);
+    let loaded: AppStateFixture = load_encrypted(&path, new_passphrase).expect("load final");
+    assert_eq!(loaded, again);
+
+    assert_only_file(dir.path(), "session.vault");
+    #[cfg(unix)]
+    assert_mode_0600(&path);
+}
+
+#[test]
+fn vault_rekey_failure_leaves_old_file_and_session_unchanged() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("session.vault");
+    let old_passphrase = "old-session-passphrase";
+    let new_passphrase = "new-session-passphrase";
+    let state = AppStateFixture::sample();
+
+    let mut vault = create_fast(&path, old_passphrase, &state);
+    let old_key = *vault.key;
+    let original = fs::read(&path).expect("read original vault");
+
+    // Make the destination path a directory so the atomic rename fails.
+    fs::remove_file(&path).expect("remove original");
+    fs::create_dir(&path).expect("create directory at vault path");
+    let err = vault
+        .rekey(new_passphrase, &state)
+        .expect_err("rekey over a directory must fail");
+    assert!(matches!(err, StoreError::Io(_)));
+    assert_eq!(*vault.key, old_key, "failed rekey must keep the cached key");
+    fs::remove_dir(&path).expect("remove directory");
+    fs::write(&path, &original).expect("restore original vault");
+    assert_only_file(dir.path(), "session.vault");
+
+    // The original passphrase still opens the restored file and the session
+    // can still save with its old key.
+    let (_vault, loaded): (Vault, AppStateFixture) =
+        unlock(&path, old_passphrase).expect("unlock with old passphrase");
+    assert_eq!(loaded, state);
+    assert!(matches!(
+        unlock::<AppStateFixture>(&path, new_passphrase),
+        Err(StoreError::Crypto)
+    ));
+    let mut updated = state.clone();
+    updated.version = 5;
+    vault.save(&updated).expect("save after failed rekey");
+    let loaded: AppStateFixture = load_encrypted(&path, old_passphrase).expect("load after save");
+    assert_eq!(loaded, updated);
+    assert!(matches!(
+        unlock::<AppStateFixture>(&path, new_passphrase),
+        Err(StoreError::Crypto)
+    ));
+
+    // A subsequent rekey still succeeds.
+    vault.rekey(new_passphrase, &updated).expect("rekey retry");
+    let (_, loaded): (Vault, AppStateFixture) =
+        unlock(&path, new_passphrase).expect("unlock with new passphrase");
+    assert_eq!(loaded, updated);
+    assert!(matches!(
+        unlock::<AppStateFixture>(&path, old_passphrase),
+        Err(StoreError::Crypto)
+    ));
+    #[cfg(unix)]
+    assert_mode_0600(&path);
+}
+
+#[test]
 fn vault_unlock_wrong_passphrase_and_tampering() {
     let dir = tempdir().expect("tempdir");
     let path = dir.path().join("session.vault");
