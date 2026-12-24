@@ -26,6 +26,7 @@ enum Panel {
     CodeStatus,
     Invite,
     Sas,
+    SafetyCode,
     Chat,
     KeyMismatch,
     ResetConfirm,
@@ -67,6 +68,7 @@ struct UiState {
     focused_panel: Option<Panel>,
     focused_chat: Option<String>,
     last_sas_key: Option<(String, String)>,
+    last_safety_key: Option<(String, String)>,
     /// Chat id waiting for the second confirmation before resetting its pin.
     confirm_reset_chat: Option<String>,
 }
@@ -103,6 +105,9 @@ struct Widgets {
     sas_panel: View,
     sas_code: Text,
     sas_select: Select,
+    safety_panel: View,
+    safety_code: Text,
+    safety_select: Select,
     mismatch_panel: View,
     mismatch_select: Select,
     reset_confirm_panel: View,
@@ -174,6 +179,7 @@ fn install_ui(
         focused_panel: None,
         focused_chat: None,
         last_sas_key: None,
+        last_safety_key: None,
         confirm_reset_chat: None,
     }));
 
@@ -385,6 +391,34 @@ fn install_ui(
         .child(&sas_hint)
         .child(&sas_select);
 
+    // ---- Invite safety-code panel ----------------------------------------
+    let safety_title = Text::new(&app, lang.tr(Key::SafetyCodeTitle))
+        .fg(theme.accent)
+        .bold();
+    let safety_code = Text::new(&app, "")
+        .fg(theme.foreground)
+        .bold()
+        .selectable(true);
+    let safety_hint = Text::new(&app, lang.tr(Key::SafetyCodeHint))
+        .fg(theme.foreground)
+        .wrap(WrapMode::Word);
+    let safety_select = Select::new(&app)
+        .options([
+            lang.tr(Key::SafetyCodeOptionContinue),
+            lang.tr(Key::SafetyCodeOptionDisconnect),
+        ])
+        .show_description(false)
+        .grow(1.0);
+    let safety_panel = View::new(&app)
+        .grow(1.0)
+        .gap(1)
+        .padding_x(2)
+        .padding_y(1)
+        .child(&safety_title)
+        .child(&safety_code)
+        .child(&safety_hint)
+        .child(&safety_select);
+
     // ---- Key-change recovery panels --------------------------------------
     let mismatch_title = Text::new(&app, lang.tr(Key::MismatchTitle))
         .fg(theme.error)
@@ -508,6 +542,7 @@ fn install_ui(
         .child(&code_panel)
         .child(&invite_panel)
         .child(&sas_panel)
+        .child(&safety_panel)
         .child(&mismatch_panel)
         .child(&reset_confirm_panel)
         .child(&chat_panel);
@@ -565,6 +600,9 @@ fn install_ui(
         sas_panel,
         sas_code,
         sas_select,
+        safety_panel,
+        safety_code,
+        safety_select,
         mismatch_panel,
         mismatch_select,
         reset_confirm_panel,
@@ -777,6 +815,20 @@ fn install_ui(
         }
     });
 
+    // Invite safety-code choice.
+    widgets.safety_select.on_select({
+        let (state, cmd_tx) = (state.clone(), cmd_tx.clone());
+        move |_cx, index, _option| {
+            let chat_id = state.borrow().active_chat.clone();
+            if let Some(chat_id) = chat_id {
+                let _ = cmd_tx.send(UiCommand::ConfirmSafetyCode {
+                    chat_id,
+                    accept: index == 0,
+                });
+            }
+        }
+    });
+
     // Sidebar selection.
     widgets.sidebar_select.on_select({
         let (app, widgets, state) = (app.clone(), widgets.clone(), state.clone());
@@ -792,6 +844,8 @@ fn install_ui(
                 let panel = state.borrow().panel;
                 match panel {
                     Panel::Chat => widgets.msg_input.focus(),
+                    Panel::Sas => widgets.sas_select.focus(),
+                    Panel::SafetyCode => widgets.safety_select.focus(),
                     Panel::KeyMismatch => widgets.mismatch_select.focus(),
                     Panel::ResetConfirm => widgets.reset_confirm_select.focus(),
                     _ => {}
@@ -938,7 +992,7 @@ fn install_ui(
             if key.matches("ctrl+n") {
                 {
                     let mut s = state.borrow_mut();
-                    if s.panel != Panel::Sas {
+                    if !matches!(s.panel, Panel::Sas | Panel::SafetyCode) {
                         s.active_chat = None;
                         s.confirm_reset_chat = None;
                         s.panel = Panel::Welcome;
@@ -957,7 +1011,7 @@ fn install_ui(
                 let mut changed = false;
                 {
                     let mut s = state.borrow_mut();
-                    if s.panel == Panel::Sas {
+                    if matches!(s.panel, Panel::Sas | Panel::SafetyCode) {
                         return;
                     }
                     if s.panel == Panel::Input {
@@ -1027,6 +1081,7 @@ fn copy_target(panel: Panel, active: Option<&ChatView>) -> Option<(CopyTarget, &
         },
         Panel::Invite => (CopyTarget::Invite, chat.invite.as_deref()?),
         Panel::Sas => (CopyTarget::Sas, chat.sas.as_deref()?),
+        Panel::SafetyCode => (CopyTarget::SessionCode, chat.safety_code.as_deref()?),
         Panel::Chat => (CopyTarget::SessionCode, chat.safety_code.as_deref()?),
         _ => return None,
     };
@@ -1200,7 +1255,7 @@ fn truncate_text(text: &str, max_chars: usize) -> String {
 fn phase_icon(phase: ChatPhase) -> &'static str {
     match phase {
         ChatPhase::WaitingPeer => "○",
-        ChatPhase::AwaitingSas => "◆",
+        ChatPhase::AwaitingSas | ChatPhase::AwaitingSafetyCode => "◆",
         ChatPhase::Connecting => "◌",
         ChatPhase::Online => "●",
         ChatPhase::Offline => "◌",
@@ -1324,6 +1379,7 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
                     }
                 }
                 ChatPhase::AwaitingSas => Panel::Sas,
+                ChatPhase::AwaitingSafetyCode => Panel::SafetyCode,
                 ChatPhase::Connecting | ChatPhase::Online | ChatPhase::Offline => Panel::Chat,
                 ChatPhase::Closed => Panel::CodeStatus,
             },
@@ -1337,6 +1393,7 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
     w.code_panel.visible(desired_panel == Panel::CodeStatus);
     w.invite_panel.visible(desired_panel == Panel::Invite);
     w.sas_panel.visible(desired_panel == Panel::Sas);
+    w.safety_panel.visible(desired_panel == Panel::SafetyCode);
     w.mismatch_panel
         .visible(desired_panel == Panel::KeyMismatch);
     w.reset_confirm_panel
@@ -1539,6 +1596,18 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
                 }
             }
         }
+        Panel::SafetyCode => {
+            if let Some(chat) = &active {
+                let code = chat.safety_code.clone().unwrap_or_else(|| "…".to_string());
+                w.safety_code.set_text(format!("        {code}"));
+                let key = (chat.id.clone(), code);
+                let changed = state.borrow().last_safety_key.as_ref() != Some(&key);
+                if changed {
+                    w.safety_select.select(0);
+                    state.borrow_mut().last_safety_key = Some(key);
+                }
+            }
+        }
         Panel::CodeStatus => {
             if let Some(chat) = &active {
                 let closed = chat.phase == ChatPhase::Closed;
@@ -1616,6 +1685,7 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
             Panel::Welcome => w.welcome_select.focus(),
             Panel::Input => w.text_input.focus(),
             Panel::Sas => w.sas_select.focus(),
+            Panel::SafetyCode => w.safety_select.focus(),
             Panel::Chat => w.msg_input.focus(),
             Panel::KeyMismatch => w.mismatch_select.focus(),
             Panel::ResetConfirm => w.reset_confirm_select.focus(),
@@ -1931,6 +2001,56 @@ mod tests {
     }
 
     #[test]
+    fn invite_safety_code_prompt_shows_code_and_sends_explicit_choice() {
+        let mut h = UiHarness::new(Lang::English, VaultView::Unlocked { persistent: false });
+        let mut chat = chat_view("invite-1", ChatPhase::AwaitingSafetyCode);
+        chat.mode = ChatMode::InviteGuest;
+        chat.safety_code = Some("1234-5678-9ABC".into());
+        chat.status_text = "Verify the safety code with your peer".into();
+        h.open_newest(vec![chat]);
+        let text = h.text();
+        assert_eq!(text.lines().count(), 24);
+        assert!(text.lines().all(|line| line.chars().count() <= 80));
+        assert!(text.contains("Confirm safety code"));
+        assert!(text.contains("1234-5678-9ABC"));
+        assert!(text.contains("Codes match — continue"));
+        assert!(text.contains("Codes do not match — disconnect"));
+        assert!(!has_cyrillic(&text), "safety code panel:\n{text}");
+
+        // Default option accepts and sends ConfirmSafetyCode { accept: true }.
+        h.app.press("enter");
+        let commands = h.commands();
+        assert_eq!(commands.len(), 1);
+        match &commands[0] {
+            UiCommand::ConfirmSafetyCode { chat_id, accept } => {
+                assert_eq!(chat_id, "invite-1");
+                assert!(*accept);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // A new code resets the choice; Down + Enter rejects.
+        let mut chat = chat_view("invite-1", ChatPhase::AwaitingSafetyCode);
+        chat.mode = ChatMode::InviteGuest;
+        chat.safety_code = Some("ZZZZ-ZZZZ-ZZZZ".into());
+        chat.status_text = "Verify the safety code with your peer".into();
+        h.send(BackendEvent::Chats(vec![chat]));
+        let text = h.text();
+        assert!(text.contains("ZZZZ-ZZZZ-ZZZZ"));
+        h.app.press("down");
+        h.app.press("enter");
+        let commands = h.commands();
+        assert_eq!(commands.len(), 1);
+        match &commands[0] {
+            UiCommand::ConfirmSafetyCode { chat_id, accept } => {
+                assert_eq!(chat_id, "invite-1");
+                assert!(!*accept);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
     fn key_mismatch_needs_two_step_confirmation() {
         let mut h = UiHarness::new(Lang::English, VaultView::Unlocked { persistent: false });
         let mut chat = chat_view("mismatch", ChatPhase::Offline);
@@ -2058,6 +2178,12 @@ mod tests {
             copy_target(Panel::Chat, Some(&online)),
             Some((CopyTarget::SessionCode, "1234-5678-9ABC"))
         );
+        let mut invite_gate = chat_view("c", ChatPhase::AwaitingSafetyCode);
+        invite_gate.safety_code = Some("1234-5678-9ABC".into());
+        assert_eq!(
+            copy_target(Panel::SafetyCode, Some(&invite_gate)),
+            Some((CopyTarget::SessionCode, "1234-5678-9ABC"))
+        );
         assert_eq!(
             copy_target(Panel::Chat, Some(&chat_view("c", ChatPhase::Online))),
             None
@@ -2144,6 +2270,18 @@ mod tests {
         let text = h.text();
         assert!(text.contains("Safety code verification"));
         assert!(!has_cyrillic(&text), "sas:\n{text}");
+
+        // Invite safety-code panel.
+        let h = UiHarness::new(Lang::English, VaultView::Unlocked { persistent: false });
+        let mut chat = chat_view("invite-code", ChatPhase::AwaitingSafetyCode);
+        chat.mode = ChatMode::InviteGuest;
+        chat.safety_code = Some("1234-5678-9ABC".into());
+        chat.status_text = "Verify the safety code with your peer".into();
+        h.open_newest(vec![chat]);
+        let text = h.text();
+        assert!(text.contains("Confirm safety code"));
+        assert!(text.contains("1234-5678-9ABC"));
+        assert!(!has_cyrillic(&text), "safety code:\n{text}");
 
         // Chat panel.
         let h = UiHarness::new(Lang::English, VaultView::Unlocked { persistent: false });
@@ -2638,6 +2776,48 @@ mod tests {
         b.app.type_text(&invite);
         b.app.press("enter");
 
+        // Both peers must confirm the invite safety code before the chat starts.
+        assert!(
+            a.wait_for(Duration::from_secs(8), |s| has_chat(s, |c| c.phase
+                == ChatPhase::AwaitingSafetyCode
+                && c.safety_code.is_some())),
+            "A did not reach the invite safety-code prompt: {}",
+            a.render_text()
+        );
+        assert!(
+            b.wait_for(Duration::from_secs(8), |s| has_chat(s, |c| c.phase
+                == ChatPhase::AwaitingSafetyCode
+                && c.safety_code.is_some())),
+            "B did not reach the invite safety-code prompt: {}",
+            b.render_text()
+        );
+        let safety_a = a.state.borrow().chats[0].safety_code.clone().unwrap();
+        let safety_b = b.state.borrow().chats[0].safety_code.clone().unwrap();
+        assert_eq!(safety_a, safety_b);
+        assert!(
+            !a.state
+                .borrow()
+                .chats
+                .iter()
+                .any(|c| c.phase == ChatPhase::Online)
+        );
+        assert!(
+            !b.state
+                .borrow()
+                .chats
+                .iter()
+                .any(|c| c.phase == ChatPhase::Online)
+        );
+        for text in [a.render_text(), b.render_text()] {
+            assert!(
+                text.contains("Подтвердите код безопасности"),
+                "panel:\n{text}"
+            );
+            assert!(text.contains(&safety_a), "panel:\n{text}");
+        }
+        a.app.press("enter");
+        b.app.press("enter");
+
         assert!(
             a.wait_for(Duration::from_secs(8), |s| has_chat(s, |c| c.phase
                 == ChatPhase::Online)),
@@ -2769,6 +2949,88 @@ mod tests {
             a.render_text()
         );
         assert!(b.render_text().contains("Собеседник: после рестарта"));
+
+        a.stop();
+        b.stop();
+    }
+
+    #[test]
+    fn local_invite_rejection_closes_chat_without_confirming() {
+        let dir_a = TempDataDir::new("invite-reject-a");
+        let dir_b = TempDataDir::new("invite-reject-b");
+        let config_a = local_config(&dir_a, None, true, false, Lang::English);
+        let config_b = local_config(&dir_b, None, true, false, Lang::English);
+        let mut a = FullApp::start(config_a, VaultView::Unlocked { persistent: false });
+        let mut b = FullApp::start(config_b, VaultView::Unlocked { persistent: false });
+
+        // A: welcome menu -> Create invite (third option).
+        a.app.press("down");
+        a.app.press("down");
+        a.app.press("enter");
+        assert!(
+            a.wait_for(Duration::from_secs(8), |s| has_chat(s, |c| c
+                .invite
+                .is_some()
+                && c.phase == ChatPhase::WaitingPeer)),
+            "A did not publish an invite: {}",
+            a.render_text()
+        );
+        let invite = a.state.borrow().chats[0]
+            .invite
+            .clone()
+            .expect("invite URI");
+
+        // B: welcome menu -> Import invite (fourth option).
+        b.app.press("down");
+        b.app.press("down");
+        b.app.press("down");
+        b.app.press("enter");
+        b.app.type_text(&invite);
+        b.app.press("enter");
+
+        assert!(
+            a.wait_for(Duration::from_secs(8), |s| has_chat(s, |c| c.phase
+                == ChatPhase::AwaitingSafetyCode
+                && c.safety_code.is_some())),
+            "A did not reach the invite safety-code prompt: {}",
+            a.render_text()
+        );
+        assert!(
+            b.wait_for(Duration::from_secs(8), |s| has_chat(s, |c| c.phase
+                == ChatPhase::AwaitingSafetyCode
+                && c.safety_code.is_some())),
+            "B did not reach the invite safety-code prompt: {}",
+            b.render_text()
+        );
+
+        // B chooses "Codes do not match — disconnect" (second option).
+        b.app.press("down");
+        b.app.press("enter");
+        assert!(
+            b.wait_for(Duration::from_secs(5), |s| has_chat(s, |c| c.phase
+                == ChatPhase::Closed
+                && c.status_text == "Invite rejected")),
+            "B did not close the rejected invite chat: {}",
+            b.render_text()
+        );
+        let text_b = b.render_text();
+        assert!(text_b.contains("Invite rejected"), "B panel:\n{text_b}");
+        assert!(!has_cyrillic(&text_b), "B panel:\n{text_b}");
+
+        // A has not confirmed or persisted the contact yet.
+        {
+            let sa = a.state.borrow();
+            let chat = &sa.chats[0];
+            assert_eq!(chat.phase, ChatPhase::AwaitingSafetyCode);
+            assert!(chat.safety_code.is_some());
+        }
+        assert!(
+            !a.state
+                .borrow()
+                .chats
+                .iter()
+                .any(|c| c.phase == ChatPhase::Online)
+        );
 
         a.stop();
         b.stop();

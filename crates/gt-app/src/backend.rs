@@ -145,6 +145,7 @@ enum ChatUpdate {
 
 enum ChatTaskCommand {
     ConfirmSas(bool),
+    ConfirmSafetyCode(bool),
     SendText { id: String, body: String },
 }
 
@@ -366,6 +367,9 @@ impl Backend {
             UiCommand::CreateInvite => self.cmd_create_invite().await,
             UiCommand::ImportInvite(raw) => self.cmd_import_invite(raw).await,
             UiCommand::ConfirmSas { chat_id, accept } => self.cmd_confirm_sas(&chat_id, accept),
+            UiCommand::ConfirmSafetyCode { chat_id, accept } => {
+                self.cmd_confirm_safety_code(&chat_id, accept)
+            }
             UiCommand::SendText { chat_id, body } => self.cmd_send_text(&chat_id, body),
             UiCommand::ResetContact { chat_id } => self.cmd_reset_contact(&chat_id),
             UiCommand::UnlockVault { passphrase } => self.cmd_unlock_vault(passphrase).await,
@@ -886,6 +890,27 @@ impl Backend {
         self.emit_chats();
     }
 
+    fn cmd_confirm_safety_code(&mut self, chat_id: &str, accept: bool) {
+        let lang = self.config.lang;
+        let Some(chat) = self.chats.iter_mut().find(|c| c.view.id == chat_id) else {
+            return;
+        };
+        if chat.view.phase != ChatPhase::AwaitingSafetyCode {
+            return;
+        }
+        let _ = chat
+            .task_tx
+            .send(ChatTaskCommand::ConfirmSafetyCode(accept));
+        if accept {
+            chat.view.phase = ChatPhase::Connecting;
+            chat.view.status_text = lang.tr(Key::StatusConnectingDirect).to_string();
+        } else {
+            chat.view.phase = ChatPhase::Closed;
+            chat.view.status_text = lang.tr(Key::StatusInviteRejected).to_string();
+        }
+        self.emit_chats();
+    }
+
     /// Forget a contact that is blocked by a changed peer key. The caller has
     /// already confirmed the destructive reset in the UI; this only acts while
     /// the mismatch is still active and aborts the chat task.
@@ -1321,6 +1346,7 @@ async fn run_code(
             Some(ChatTaskCommand::SendText { .. }) => {
                 // The backend refuses to send before the SAS is confirmed; ignore safely.
             }
+            Some(ChatTaskCommand::ConfirmSafetyCode(_)) => {}
         }
     }
 
@@ -1872,7 +1898,8 @@ async fn run_direct(
                             unacked.push_back(ChatMessage::Text { id, body });
                         }
                         None => return Ok(()),
-                        Some(ChatTaskCommand::ConfirmSas(_)) => {}
+                        Some(ChatTaskCommand::ConfirmSas(_))
+                        | Some(ChatTaskCommand::ConfirmSafetyCode(_)) => {}
                     }
                 }
                 accepted = accept_any(listener.as_ref()) => {
@@ -1919,6 +1946,36 @@ async fn run_direct(
             update(tx, chat_id, ChatUpdate::KeyMismatch);
             continue;
         }
+        // In invite mode the first handshake shows a safety code derived from
+        // the handshake hash. Hold the connection until the user confirms it;
+        // only then persist the contact and start the online chat loop.
+        if is_invite && first_connect {
+            update(
+                tx,
+                chat_id,
+                ChatUpdate::SafetyCode {
+                    code: format_sas(&acquired.handshake_hash),
+                },
+            );
+            update(
+                tx,
+                chat_id,
+                ChatUpdate::Phase {
+                    phase: ChatPhase::AwaitingSafetyCode,
+                    status_text: lang.tr(Key::StatusVerifySafetyCode).to_string(),
+                },
+            );
+            loop {
+                match cmd_rx.recv().await {
+                    Some(ChatTaskCommand::ConfirmSafetyCode(true)) => break,
+                    Some(ChatTaskCommand::ConfirmSafetyCode(false)) | None => return Ok(()),
+                    Some(ChatTaskCommand::SendText { id, body }) => {
+                        unacked.push_back(ChatMessage::Text { id, body });
+                    }
+                    Some(ChatTaskCommand::ConfirmSas(_)) => {}
+                }
+            }
+        }
         if let Some(ctx) = &contact
             && !contact_announced
         {
@@ -1937,15 +1994,6 @@ async fn run_direct(
                 }),
             );
             contact_announced = true;
-        }
-        if is_invite {
-            update(
-                tx,
-                chat_id,
-                ChatUpdate::SafetyCode {
-                    code: format_sas(&acquired.handshake_hash),
-                },
-            );
         }
 
         let Acquired {
@@ -2046,7 +2094,8 @@ async fn run_direct(
                             reader.abort();
                             return Ok(());
                         }
-                        Some(ChatTaskCommand::ConfirmSas(_)) => {}
+                        Some(ChatTaskCommand::ConfirmSas(_))
+                        | Some(ChatTaskCommand::ConfirmSafetyCode(_)) => {}
                     }
                 }
                 frame = frame_rx.recv() => {
@@ -2826,5 +2875,126 @@ mod tests {
         drop(cmd_tx_a2);
         task_b.abort();
         task_a2.abort();
+    }
+
+    #[tokio::test]
+    async fn invite_safety_code_blocks_contact_and_online_until_confirmed() {
+        let id_a = Identity::generate().unwrap();
+        let id_b = Identity::generate().unwrap();
+
+        let (tx_a, mut rx_a) = unbounded_channel();
+        let (cmd_tx_a, cmd_rx_a) = unbounded_channel();
+        let task_a = tokio::spawn(run_chat_task(
+            Lang::English,
+            "invite-a".into(),
+            id_a,
+            ChatTaskKind::InviteHost { net: Net::Local },
+            cmd_rx_a,
+            tx_a,
+        ));
+        let invite_url = match wait_chat_update(&mut rx_a, |u| {
+            matches!(u, ChatUpdate::InviteReady { .. })
+        })
+        .await
+        {
+            ChatUpdate::InviteReady { invite } => invite,
+            _ => unreachable!(),
+        };
+        let invite = parse_invite_for_net(&Net::Local, &invite_url).unwrap();
+
+        let (tx_b, mut rx_b) = unbounded_channel();
+        let (cmd_tx_b, cmd_rx_b) = unbounded_channel();
+        let task_b = tokio::spawn(run_chat_task(
+            Lang::English,
+            "invite-b".into(),
+            id_b,
+            ChatTaskKind::InviteGuest {
+                invite,
+                net: Net::Local,
+            },
+            cmd_rx_b,
+            tx_b,
+        ));
+
+        let code_a =
+            match wait_chat_update(&mut rx_a, |u| matches!(u, ChatUpdate::SafetyCode { .. })).await
+            {
+                ChatUpdate::SafetyCode { code } => code,
+                _ => unreachable!(),
+            };
+        let code_b =
+            match wait_chat_update(&mut rx_b, |u| matches!(u, ChatUpdate::SafetyCode { .. })).await
+            {
+                ChatUpdate::SafetyCode { code } => code,
+                _ => unreachable!(),
+            };
+        assert_eq!(code_a, code_b);
+        for rx in [&mut rx_a, &mut rx_b] {
+            wait_chat_update(rx, |u| {
+                matches!(
+                    u,
+                    ChatUpdate::Phase {
+                        phase: ChatPhase::AwaitingSafetyCode,
+                        ..
+                    }
+                )
+            })
+            .await;
+        }
+
+        // Neither side may persist a contact or go online before confirming.
+        assert!(
+            timeout(Duration::from_millis(150), rx_a.recv())
+                .await
+                .is_err(),
+            "A emitted an event before safety-code confirmation"
+        );
+        assert!(
+            timeout(Duration::from_millis(150), rx_b.recv())
+                .await
+                .is_err(),
+            "B emitted an event before safety-code confirmation"
+        );
+
+        cmd_tx_a
+            .send(ChatTaskCommand::ConfirmSafetyCode(true))
+            .unwrap();
+        wait_chat_update(&mut rx_a, |u| matches!(u, ChatUpdate::Contact(_))).await;
+        wait_chat_update(&mut rx_a, |u| {
+            matches!(
+                u,
+                ChatUpdate::Phase {
+                    phase: ChatPhase::Online,
+                    ..
+                }
+            )
+        })
+        .await;
+        assert!(
+            timeout(Duration::from_millis(150), rx_b.recv())
+                .await
+                .is_err(),
+            "B emitted an event before its own confirmation"
+        );
+
+        cmd_tx_b
+            .send(ChatTaskCommand::ConfirmSafetyCode(true))
+            .unwrap();
+        wait_chat_update(&mut rx_b, |u| matches!(u, ChatUpdate::Contact(_))).await;
+        wait_chat_update(&mut rx_b, |u| {
+            matches!(
+                u,
+                ChatUpdate::Phase {
+                    phase: ChatPhase::Online,
+                    ..
+                }
+            )
+        })
+        .await;
+
+        drop(cmd_tx_a);
+        drop(cmd_tx_b);
+        task_a.abort();
+        task_b.abort();
     }
 }

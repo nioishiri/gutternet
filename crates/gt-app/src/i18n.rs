@@ -316,6 +316,7 @@ impl Lang {
         let key = match phase {
             ChatPhase::WaitingPeer => Key::PhaseWaiting,
             ChatPhase::AwaitingSas => Key::PhaseAwaitingSas,
+            ChatPhase::AwaitingSafetyCode => Key::PhaseAwaitingSafetyCode,
             ChatPhase::Connecting => Key::PhaseConnecting,
             ChatPhase::Online => Key::PhaseOnline,
             ChatPhase::Offline => Key::PhaseOffline,
@@ -520,6 +521,21 @@ catalog! {
     SasOptionAccept => ("Код совпадает — продолжить", "Codes match — continue"),
     SasOptionReject => ("Код не совпадает — отменить", "Codes do not match — cancel"),
 
+    // Invite safety-code confirmation panel.
+    SafetyCodeTitle => ("Подтвердите код безопасности", "Confirm safety code"),
+    SafetyCodeHint => (
+        "Сравните этот код с собеседником по другому каналу (голосом или лично). Он выведен из рукопожатия Noise и не привязан к SPAKE2. Если коды различаются — отключитесь: кто-то может вмешиваться в соединение. • Ctrl+C — копировать",
+        "Compare this code with your peer over another channel (voice or in person). It is derived from the Noise handshake and is not bound to SPAKE2. If the codes differ, disconnect: someone may be interfering with the connection. • Ctrl+C — copy",
+    ),
+    SafetyCodeOptionContinue => (
+        "Код совпадает — продолжить",
+        "Codes match — continue",
+    ),
+    SafetyCodeOptionDisconnect => (
+        "Код не совпадает — отключиться",
+        "Codes do not match — disconnect",
+    ),
+
     // Key-mismatch and reset confirmation panels.
     MismatchTitle => ("Ключ собеседника изменился", "Peer key changed"),
     MismatchText => (
@@ -585,6 +601,7 @@ catalog! {
     // Chat phase labels.
     PhaseWaiting => ("ожидание", "waiting"),
     PhaseAwaitingSas => ("сверка кода", "verifying code"),
+    PhaseAwaitingSafetyCode => ("сверка кода безопасности", "verifying safety code"),
     PhaseConnecting => ("подключение", "connecting"),
     PhaseOnline => ("P2P онлайн", "P2P online"),
     PhaseOffline => ("не в сети", "offline"),
@@ -645,6 +662,7 @@ catalog! {
         "Establishing direct P2P connection…",
     ),
     StatusPairingCancelled => ("Знакомство отменено", "Pairing cancelled"),
+    StatusInviteRejected => ("Приглашение отклонено", "Invite rejected"),
     StatusPeerFoundPake => ("Собеседник найден, идёт PAKE…", "Peer found, running PAKE…"),
     StatusKeyMismatch => (
         "Ключ собеседника изменился — соединение отклонено",
@@ -802,6 +820,7 @@ mod tests {
         for phase in [
             ChatPhase::WaitingPeer,
             ChatPhase::AwaitingSas,
+            ChatPhase::AwaitingSafetyCode,
             ChatPhase::Connecting,
             ChatPhase::Online,
             ChatPhase::Offline,

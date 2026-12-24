@@ -77,8 +77,8 @@ crates/
   gt-app/     binary `gutternet`: OpenTUI frontend + async backend + vault integration
     main.rs      CLI (--relay, --local, --tor-bin, --data-dir, --bootstrap-timeout-secs, --ephemeral, --history, --lang)
     i18n.rs      Russian/English string catalog, dynamic status/notice formatters
-    ui.rs        OpenTUI widgets, panels, key handling, vault setup/unlock prompts, key-mismatch reset/confirmation panels, Ctrl+C clipboard copy, ChatView rendering
-    backend.rs   actor: Tor startup, vault lifecycle, restore/reconnect, per-chat tasks, key-mismatch reset, direct supervisor
+    ui.rs        OpenTUI widgets, panels, key handling, vault setup/unlock prompts, SAS and invite safety-code confirmation panels, key-mismatch reset/confirmation panels, Ctrl+C clipboard copy, ChatView rendering
+    backend.rs   actor: Tor startup, vault lifecycle, restore/reconnect, per-chat tasks, SAS/invite safety-code gates, key-mismatch reset, direct supervisor
     storage.rs   versioned AppState/SavedChat JSON payload, validation, restore views, ContactInfo
     net.rs       Net::{Tor,Local}, RelayTarget parsing, BoxStream transport abstraction
     model.rs     UiCommand, BackendEvent, ChatView, ChatPhase, DeliveryStatus, VaultView
@@ -126,6 +126,10 @@ instead of reading them whole. For large files, `rg` for the symbol first.
   25s handshake timeout). Do not add simultaneous A→B dialing without updating protocol/tests.
 - Invite: dialer sends `AUTH <token>\n`, listener replies `OK\n`; listener pins first
   key that completes handshake; token is reused for reconnects while the chat is open.
+  On the first invite handshake both sides show `format_sas(handshake_hash)` in the
+  `AwaitingSafetyCode` gate; it must be explicitly confirmed before the chat goes online,
+  sends messages, or persists the contact. Declining closes the local chat task. Later
+  reconnects and saved-contact restores rely on the pinned key and do not prompt again.
 - Vault: `<data-dir>/vault.json.enc`, `GTVAULT1` format unchanged; `gt_store::create`/`unlock`
   run Argon2id once and `Vault::save` reuses the cached key with a fresh 24-byte nonce.
   Never persist pairing codes, invite tokens, unfinished pairing sessions or the outbox.
@@ -167,8 +171,9 @@ instead of reading them whole. For large files, `rg` for the symbol first.
   pairing and SAS/safety-code check). Still missing: passphrase rekey/change.
 - UI is localized: Russian (default) and English (`--lang` / `GUTTERNET_LANG`).
   The vault setup panel is laid out to fit 80x24; Ctrl+C copies the shown pairing
-  code, invite URI, SAS or invite safety code (Ctrl+Q quits). UX around the invite
-  safety code is still basic.
+  code, invite URI, SAS or invite safety code (Ctrl+Q quits). The invite safety code
+  requires explicit confirmation on the first connection (see the invite invariant);
+  token rotation and listener timeout after the first connection remain open.
 - Pairing codes, invite tokens, unfinished sessions and the in-memory outbox are never
   persisted; restored chats do not retransmit the outbox.
 - Default public onion relay is deployed and baked in (`DEFAULT_RELAY`); it is a
@@ -181,10 +186,11 @@ instead of reading them whole. For large files, `rg` for the symbol first.
   flows, vault creation/unlock, history, restart reconnect, outbox/reconnect) is now
   covered by automated tests.
 - No offline store-and-forward, files, groups, multi-device, PQ, Tor client auth, or bridges UI.
-- Real Tor E2E is not automated in CI; `gt-app` has 36 tests (parsing/storage/reset,
-  local outbox/reconnect, OpenTUI `TestApp` render and 80x24 layout tests, clipboard
-  copy helpers including a headless write, English-render no-Cyrillic checks, and full
-  local UI+backend code-word and invite flows with vault/history/restart reconnect) and
+- Real Tor E2E is not automated in CI; `gt-app` has 39 tests (parsing/storage/reset,
+  local outbox/reconnect, invite safety-code gating and rejection, OpenTUI `TestApp`
+  render and 80x24 layout tests, clipboard copy helpers including a headless write,
+  English-render no-Cyrillic checks, and full local UI+backend code-word and invite
+  flows with vault/history/safety-code confirmation/restart reconnect) and
   `gt-store` has 20. CI runs fmt, clippy and the default test suite on GitHub Actions.
 - GitHub tasks: #1 relay + `DEFAULT_RELAY`, #2 vault wiring, and #6 automated tests,
   localization and UX are implemented in tree; still open: #3 real Tor E2E automation

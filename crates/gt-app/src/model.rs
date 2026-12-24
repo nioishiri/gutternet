@@ -47,6 +47,8 @@ pub enum UiCommand {
     ImportInvite(String),
     /// Answer the SAS prompt for a pending pairing.
     ConfirmSas { chat_id: String, accept: bool },
+    /// Answer the invite safety-code prompt after the first invite handshake.
+    ConfirmSafetyCode { chat_id: String, accept: bool },
     /// Queue a text message for a chat.
     SendText { chat_id: String, body: String },
     /// Forget a saved contact whose pinned key changed and its history, so the
@@ -119,6 +121,8 @@ pub enum ChatPhase {
     WaitingPeer,
     /// PAKE and hello exchange succeeded; the SAS prompt is waiting for the user.
     AwaitingSas,
+    /// First invite handshake succeeded; the safety-code prompt is waiting for the user.
+    AwaitingSafetyCode,
     /// Direct onion connection is being established.
     Connecting,
     /// Direct P2P channel is up.
@@ -176,7 +180,8 @@ pub struct ChatView {
     pub invite: Option<String>,
     /// Short authentication string to compare on first code pairing.
     pub sas: Option<String>,
-    /// Optional extra safety code derived from the invite Noise handshake.
+    /// Safety code derived from the first invite Noise handshake, shown for
+    /// explicit confirmation before the chat becomes online.
     pub safety_code: Option<String>,
     pub messages: Vec<MessageView>,
 }
