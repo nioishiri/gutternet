@@ -20,10 +20,10 @@ when your task needs them. Do not read every document in `docs/` up front.
   `<data-dir>/bridges.txt`) using the unmodified bundled `lyrebird` 0.10.0 from the
   pinned expert bundle (Snowflake, obfs4, WebTunnel, meek_lite); there is no bridges
   TUI panel and no `conjure-client`. Vault passphrase rekey works from the unlocked
-  UI (`Ctrl+K`). Automated real-Tor E2E tests and a manual/nightly workflow
-  (`.github/workflows/real-tor-e2e.yml`) exist; local Snowflake validation passed,
-  while the first GitHub Actions run and direct-Tor fresh-install verification
-  remain open (issue #9).
+  UI (`Ctrl+K`). Automated real-Tor E2E tests and an opt-in manual/nightly workflow
+  (`.github/workflows/real-tor-e2e.yml`) exist; local Snowflake validation and a
+  direct-Tor GitHub Actions run passed (2026-12-25, run 51817443509), satisfying
+  the MVP real-Tor validation gate (issue #9).
 - **Stack:** Rust (edition 2024, MSRV 1.88), official OpenTUI 0.9.19 Rust crates
   (native Zig renderer, no JavaScript; release archives build it video-free),
   isolated C Tor child process (system `tor` in dev; bundled unmodified Tor
@@ -275,13 +275,16 @@ instead of reading them whole. For large files, `rg` for the symbol first.
   its release notes were not rewritten, and a new release is needed to ship it.
 - Tor network egress in the current dev sandbox stalls at 10% bootstrap on direct
   Tor; bundled `lyrebird` Snowflake reached 100% in a local smoke and in the ignored
-  real-Tor tests. Manual two-machine real-Tor E2E runs are recorded in GitHub
-  issue #3 (first with a separate `snowflake-client`, then re-run with the bundled
-  `lyrebird`/`--snowflake` path); the automated workflow has not yet been observed
-  on GitHub Actions and direct-Tor fresh-install verification remains open (issue
-  #9). Local `--local` E2E (code and invite flows, vault creation/unlock, history,
-  passphrase change with old-passphrase rejection after restart, restart reconnect,
-  outbox/reconnect) and the ignored real-Tor code/invite E2E tests are automated.
+  real-Tor tests. The opt-in real-Tor workflow passed in direct mode on GitHub
+  Actions (2026-12-25, run 51817443509), covering the ignored `real_tor` test and
+  the two-client/relay code and invite E2E tests; it is not part of PR CI and
+  depends on the public Tor network (slow/flaky; code pairing retries transient
+  relay-join failures up to three times). Manual two-machine real-Tor E2E runs are
+  recorded in GitHub issue #3 (first with a separate `snowflake-client`, then
+  re-run with the bundled `lyrebird`/`--snowflake` path). Local `--local` E2E (code
+  and invite flows, vault creation/unlock, history, passphrase change with
+  old-passphrase rejection after restart, restart reconnect, outbox/reconnect) and
+  the ignored real-Tor code/invite E2E tests are automated.
 - No offline store-and-forward, files, groups, multi-device, PQ, Tor client auth,
   bridges UI, or `conjure-client`.
 - Real Tor E2E is opt-in (ignored tests + manual/nightly workflow), not part of the
@@ -298,14 +301,13 @@ instead of reading them whole. For large files, `rg` for the symbol first.
   Actions; `.github/workflows/real-tor-e2e.yml` runs the ignored tests manually or
   nightly.
 - GitHub tasks: #1 relay + `DEFAULT_RELAY`, #2 vault wiring, #3 manual real-Tor E2E
-  + bridge/PT support, and #6 automated tests, localization and UX are
-  implemented/closed in tree; #4 out-of-box packaging (self-contained Linux x86_64
-  release archive, first tagged pre-release `v0.1.0-pre.1`) is implemented in tree
-  but stays open for the clean-machine check/new release shipping `lyrebird`; #9
-  tracks the remaining real-Tor automation items (first GitHub Actions run,
-  direct-Tor fresh installs); #5 offline mailbox + ratchet remains open.
-  Signed/reproducible builds/attestations, config file, bridges UI, and
-  non-linux-x64 releases remain unimplemented.
+  + bridge/PT support, #6 automated tests/localization/UX, and #9 automated real-Tor
+  E2E (workflow passed direct mode on 2026-12-25) are implemented/closed in tree;
+  #4 out-of-box packaging (self-contained Linux x86_64 release archive, first tagged
+  pre-release `v0.1.0-pre.1`) is implemented in tree but stays open for the
+  clean-machine check/new tagged release shipping `lyrebird`; #5 offline mailbox +
+  ratchet remains open. Signed/reproducible builds/attestations, config file,
+  bridges UI, and non-linux-x64 releases remain unimplemented.
 
 ## Change checklist
 
