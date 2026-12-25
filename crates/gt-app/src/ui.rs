@@ -2939,16 +2939,27 @@ mod tests {
                 thread: Some(thread),
             }
         }
-    }
 
-    impl Drop for LocalRelay {
-        fn drop(&mut self) {
+        fn local_port(&self) -> u16 {
+            self.addr
+                .parse::<SocketAddr>()
+                .expect("local relay address")
+                .port()
+        }
+
+        fn stop(&mut self) {
             if let Some(stop) = self.stop.take() {
                 let _ = stop.send(());
             }
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
             }
+        }
+    }
+
+    impl Drop for LocalRelay {
+        fn drop(&mut self) {
+            self.stop();
         }
     }
 
@@ -3034,6 +3045,31 @@ mod tests {
             self.app.render().text()
         }
 
+        fn safe_summary(&self) -> String {
+            let state = self.state.borrow();
+            safe_state_summary(&state)
+        }
+
+        /// Wait until Tor is ready in non-local mode, failing fast when the
+        /// backend reports `TorView::Failed` without leaking error details.
+        fn wait_tor_ready(&self, timeout: Duration) {
+            let state = self.state.clone();
+            let ready = self.app.wait_until(timeout, move || {
+                let s = state.borrow();
+                match &s.tor {
+                    TorView::Ready { local: false } => true,
+                    TorView::Failed(_) => {
+                        panic!("Tor failed to become ready (details omitted)");
+                    }
+                    _ => false,
+                }
+            });
+            if !ready {
+                let tor = tor_state_name(&self.state.borrow().tor);
+                panic!("Tor did not become ready before timeout (tor={tor})");
+            }
+        }
+
         fn stop(&mut self) {
             if let Some(backend) = self.backend.take() {
                 backend.shutdown();
@@ -3045,6 +3081,42 @@ mod tests {
         fn drop(&mut self) {
             self.stop();
         }
+    }
+
+    fn phase_name(phase: ChatPhase) -> &'static str {
+        match phase {
+            ChatPhase::WaitingPeer => "WaitingPeer",
+            ChatPhase::AwaitingSas => "AwaitingSas",
+            ChatPhase::AwaitingSafetyCode => "AwaitingSafetyCode",
+            ChatPhase::Connecting => "Connecting",
+            ChatPhase::Online => "Online",
+            ChatPhase::Offline => "Offline",
+            ChatPhase::Closed => "Closed",
+        }
+    }
+
+    fn tor_state_name(tor: &TorView) -> &'static str {
+        match tor {
+            TorView::Starting => "starting",
+            TorView::Bootstrapping { .. } => "bootstrapping",
+            TorView::Ready { local: false } => "ready",
+            TorView::Ready { local: true } => "ready-local",
+            TorView::Failed(_) => "failed",
+        }
+    }
+
+    /// Safe diagnostic state for assertions: never includes secrets, peer
+    /// addresses, message bodies, status text or Tor error/log details.
+    fn safe_state_summary(state: &UiState) -> String {
+        let phases: Vec<&'static str> = state.chats.iter().map(|c| phase_name(c.phase)).collect();
+        let message_count: usize = state.chats.iter().map(|c| c.messages.len()).sum();
+        format!(
+            "tor={}, chats={}, phases=[{}], messages={}",
+            tor_state_name(&state.tor),
+            state.chats.len(),
+            phases.join(","),
+            message_count
+        )
     }
 
     fn has_chat(state: &UiState, predicate: impl Fn(&ChatView) -> bool) -> bool {
@@ -3720,6 +3792,488 @@ mod tests {
                 .chats
                 .iter()
                 .any(|c| c.phase == ChatPhase::Online)
+        );
+
+        a.stop();
+        b.stop();
+    }
+
+    // ---- Real-Tor end-to-end helpers and ignored tests ---------------------
+
+    struct RealTorEnv {
+        bridges: Vec<String>,
+        bootstrap_timeout: Duration,
+        wait_timeout: Duration,
+    }
+
+    fn env_timeout_secs(name: &str, default_secs: u64) -> Duration {
+        let secs = std::env::var(name)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .filter(|secs| *secs > 0)
+            .unwrap_or(default_secs);
+        Duration::from_secs(secs)
+    }
+
+    fn real_tor_env() -> RealTorEnv {
+        let snowflake = std::env::var("GUTTERNET_E2E_SNOWFLAKE")
+            .map(|raw| !raw.trim().is_empty())
+            .unwrap_or(false);
+        let bridges_file = std::env::var("GUTTERNET_E2E_BRIDGES_FILE")
+            .ok()
+            .map(|raw| raw.trim().to_string())
+            .filter(|raw| !raw.is_empty());
+        assert!(
+            !(snowflake && bridges_file.is_some()),
+            "GUTTERNET_E2E_SNOWFLAKE and GUTTERNET_E2E_BRIDGES_FILE must not be combined"
+        );
+
+        let bridges = if snowflake {
+            gt_tor::DEFAULT_SNOWFLAKE_BRIDGES
+                .iter()
+                .map(|line| (*line).to_string())
+                .collect()
+        } else if let Some(path) = bridges_file {
+            let contents = match std::fs::read_to_string(&path) {
+                Ok(contents) => contents,
+                Err(_) => panic!("could not read GUTTERNET_E2E_BRIDGES_FILE"),
+            };
+            let lines: Vec<String> = contents
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .map(str::to_string)
+                .collect();
+            assert!(
+                !lines.is_empty(),
+                "GUTTERNET_E2E_BRIDGES_FILE contains no bridge lines"
+            );
+            lines
+        } else {
+            Vec::new()
+        };
+
+        RealTorEnv {
+            bridges,
+            bootstrap_timeout: env_timeout_secs("GUTTERNET_E2E_BOOTSTRAP_TIMEOUT_SECS", 300),
+            wait_timeout: env_timeout_secs("GUTTERNET_E2E_WAIT_TIMEOUT_SECS", 240),
+        }
+    }
+
+    fn real_tor_config(
+        data_dir: &TempDataDir,
+        relay: Option<RelayTarget>,
+        env: &RealTorEnv,
+    ) -> BackendConfig {
+        BackendConfig {
+            relay,
+            local: false,
+            tor_bin: None,
+            pt_bin: None,
+            bridges: env.bridges.clone(),
+            data_dir: data_dir.path().clone(),
+            bootstrap_timeout: env.bootstrap_timeout,
+            ephemeral: true,
+            history: false,
+            lang: Lang::English,
+        }
+    }
+
+    /// In-process rendezvous relay backed by its own isolated Tor process.
+    ///
+    /// The relay onion is only used for the initial rendezvous; tests stop both
+    /// this Tor process and the relay server to prove messages then flow over
+    /// the direct peer-to-peer onion channel.
+    struct RealTorRelay {
+        relay: LocalRelay,
+        _tor_data_dir: TempDataDir,
+        runtime: Option<tokio::runtime::Runtime>,
+        tor: Option<gt_tor::SystemTor>,
+        onion: Option<String>,
+    }
+
+    impl RealTorRelay {
+        fn start(env: &RealTorEnv) -> Self {
+            let relay = LocalRelay::start();
+            let relay_port = relay.local_port();
+            let tor_data_dir = TempDataDir::new("relay-tor");
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .expect("build relay Tor runtime");
+            let tor_config = gt_tor::TorConfig {
+                tor_bin: None,
+                pt_bin: None,
+                data_dir: tor_data_dir.path().clone(),
+                bootstrap_timeout: env.bootstrap_timeout,
+                bridges: env.bridges.clone(),
+                extra_torrc_lines: Vec::new(),
+            };
+
+            let started = runtime.block_on(async {
+                let tor = gt_tor::SystemTor::start(tor_config)
+                    .await
+                    .map_err(|_| "relay Tor failed to start")?;
+                if tor.wait_bootstrapped(env.bootstrap_timeout).await.is_err() {
+                    let _ = tor.shutdown().await;
+                    return Err("relay Tor did not bootstrap before timeout");
+                }
+                let published = match tor.publish_onion(relay_port, None).await {
+                    Ok(service) => service,
+                    Err(_) => {
+                        let _ = tor.shutdown().await;
+                        return Err("relay Tor could not publish its onion service");
+                    }
+                };
+
+                // The relay onion must be reachable before clients dial it.
+                let deadline = tokio::time::Instant::now() + env.wait_timeout;
+                let mut reachable = false;
+                while tokio::time::Instant::now() < deadline {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let attempt_timeout = remaining.min(Duration::from_secs(30));
+                    let connected = tokio::time::timeout(
+                        attempt_timeout,
+                        tor.connect(&published.onion_address, 80),
+                    )
+                    .await;
+                    if let Ok(Ok(stream)) = connected {
+                        drop(stream);
+                        reachable = true;
+                        break;
+                    }
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    tokio::time::sleep(remaining.min(Duration::from_millis(500))).await;
+                }
+                if !reachable {
+                    let _ = tor.shutdown().await;
+                    return Err("relay onion did not become reachable before timeout");
+                }
+                Ok((tor, published.onion_address))
+            });
+
+            let (tor, onion) = match started {
+                Ok(value) => value,
+                Err(message) => panic!("{message}"),
+            };
+            Self {
+                relay,
+                _tor_data_dir: tor_data_dir,
+                runtime: Some(runtime),
+                tor: Some(tor),
+                onion: Some(onion),
+            }
+        }
+
+        fn relay_target(&self) -> RelayTarget {
+            RelayTarget {
+                host: self.onion.clone().expect("relay onion service"),
+                port: 80,
+            }
+        }
+
+        fn stop(&mut self) {
+            if let Some(tor) = self.tor.take()
+                && let Some(runtime) = &self.runtime
+            {
+                let _ = runtime.block_on(tor.shutdown());
+            }
+            self.runtime.take();
+            self.onion.take();
+            self.relay.stop();
+        }
+    }
+
+    impl Drop for RealTorRelay {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires tor binary and Tor network access"]
+    fn real_tor_code_flow_end_to_end() {
+        const MSG_B_TO_A: &str = "real-tor code test message b to a";
+        const MSG_A_TO_B: &str = "real-tor code test message a to b";
+
+        let env = real_tor_env();
+        let mut relay = RealTorRelay::start(&env);
+        let relay_target = relay.relay_target();
+        let dir_a = TempDataDir::new("real-code-a");
+        let dir_b = TempDataDir::new("real-code-b");
+        let config_a = real_tor_config(&dir_a, Some(relay_target.clone()), &env);
+        let config_b = real_tor_config(&dir_b, Some(relay_target), &env);
+        let mut a = FullApp::start(config_a, VaultView::Unlocked { persistent: false });
+        let mut b = FullApp::start(config_b, VaultView::Unlocked { persistent: false });
+        let wait = env.wait_timeout;
+
+        a.wait_tor_ready(wait);
+        b.wait_tor_ready(wait);
+
+        // A: welcome menu -> Create code (first option).
+        a.app.press("enter");
+        assert!(
+            a.wait_for(wait, |s| has_chat(s, |c| c.code.is_some()
+                && c.phase == ChatPhase::WaitingPeer)),
+            "A did not create a pairing code ({})",
+            a.safe_summary()
+        );
+        let code = {
+            let state = a.state.borrow();
+            state.chats.first().and_then(|c| c.code.clone())
+        };
+        let Some(code) = code else {
+            panic!("A pairing code missing ({})", a.safe_summary());
+        };
+
+        // B: welcome menu -> Enter code (second option), paste the code.
+        b.app.press("down");
+        b.app.press("enter");
+        b.app.type_text(&code);
+        b.app.press("enter");
+
+        assert!(
+            a.wait_for(wait, |s| has_chat(s, |c| c.phase == ChatPhase::AwaitingSas
+                && c.sas.is_some())),
+            "A did not reach AwaitingSas ({})",
+            a.safe_summary()
+        );
+        assert!(
+            b.wait_for(wait, |s| has_chat(s, |c| c.phase == ChatPhase::AwaitingSas
+                && c.sas.is_some())),
+            "B did not reach AwaitingSas ({})",
+            b.safe_summary()
+        );
+        let sas_match = {
+            let sa = a.state.borrow();
+            let sb = b.state.borrow();
+            let sas_a = sa.chats.first().and_then(|c| c.sas.as_deref());
+            let sas_b = sb.chats.first().and_then(|c| c.sas.as_deref());
+            sas_a.is_some() && sas_a == sas_b
+        };
+        assert!(
+            sas_match,
+            "SAS mismatch (A: {}; B: {})",
+            a.safe_summary(),
+            b.safe_summary()
+        );
+
+        // Both users confirm the matching SAS (first option is focused).
+        a.app.press("enter");
+        b.app.press("enter");
+        assert!(
+            a.wait_for(wait, |s| has_chat(s, |c| c.phase == ChatPhase::Online)),
+            "A did not reach Online ({})",
+            a.safe_summary()
+        );
+        assert!(
+            b.wait_for(wait, |s| has_chat(s, |c| c.phase == ChatPhase::Online)),
+            "B did not reach Online ({})",
+            b.safe_summary()
+        );
+
+        // Drop the rendezvous relay and its Tor; direct P2P must still work.
+        relay.stop();
+
+        b.app.type_text(MSG_B_TO_A);
+        b.app.press("enter");
+        assert!(
+            a.wait_for(wait, |s| has_chat(s, |c| c
+                .messages
+                .iter()
+                .any(|m| !m.outgoing && m.body == MSG_B_TO_A))),
+            "A did not receive B's message ({})",
+            a.safe_summary()
+        );
+        assert!(
+            b.wait_for(wait, |s| has_chat(s, |c| c
+                .messages
+                .iter()
+                .any(|m| m.outgoing
+                    && m.body == MSG_B_TO_A
+                    && m.status == Some(DeliveryStatus::Delivered)))),
+            "B did not observe delivery of its message ({})",
+            b.safe_summary()
+        );
+
+        a.app.type_text(MSG_A_TO_B);
+        a.app.press("enter");
+        assert!(
+            b.wait_for(wait, |s| has_chat(s, |c| c
+                .messages
+                .iter()
+                .any(|m| !m.outgoing && m.body == MSG_A_TO_B))),
+            "B did not receive A's message ({})",
+            b.safe_summary()
+        );
+        assert!(
+            a.wait_for(wait, |s| has_chat(s, |c| c
+                .messages
+                .iter()
+                .any(|m| m.outgoing
+                    && m.body == MSG_A_TO_B
+                    && m.status == Some(DeliveryStatus::Delivered)))),
+            "A did not observe delivery of its message ({})",
+            a.safe_summary()
+        );
+
+        a.stop();
+        b.stop();
+    }
+
+    #[test]
+    #[ignore = "requires tor binary and Tor network access"]
+    fn real_tor_invite_flow_end_to_end() {
+        const MSG_B_TO_A: &str = "real-tor invite test message b to a";
+        const MSG_A_TO_B: &str = "real-tor invite test message a to b";
+
+        let env = real_tor_env();
+        let dir_a = TempDataDir::new("real-invite-a");
+        let dir_b = TempDataDir::new("real-invite-b");
+        let config_a = real_tor_config(&dir_a, None, &env);
+        let config_b = real_tor_config(&dir_b, None, &env);
+        let mut a = FullApp::start(config_a, VaultView::Unlocked { persistent: false });
+        let mut b = FullApp::start(config_b, VaultView::Unlocked { persistent: false });
+        let wait = env.wait_timeout;
+
+        a.wait_tor_ready(wait);
+        b.wait_tor_ready(wait);
+
+        // A: welcome menu -> Create invite (third option).
+        a.app.press("down");
+        a.app.press("down");
+        a.app.press("enter");
+        assert!(
+            a.wait_for(wait, |s| has_chat(s, |c| c.invite.is_some()
+                && c.phase == ChatPhase::WaitingPeer)),
+            "A did not publish an invite ({})",
+            a.safe_summary()
+        );
+        let invite = {
+            let state = a.state.borrow();
+            state.chats.first().and_then(|c| c.invite.clone())
+        };
+        let Some(invite) = invite else {
+            panic!("A invite missing ({})", a.safe_summary());
+        };
+
+        // B: welcome menu -> Import invite (fourth option), paste the URI.
+        b.app.press("down");
+        b.app.press("down");
+        b.app.press("down");
+        b.app.press("enter");
+        b.app.type_text(&invite);
+        b.app.press("enter");
+
+        // Both peers must confirm the invite safety code before coming online.
+        assert!(
+            a.wait_for(wait, |s| has_chat(s, |c| c.phase
+                == ChatPhase::AwaitingSafetyCode
+                && c.safety_code.is_some())),
+            "A did not reach AwaitingSafetyCode ({})",
+            a.safe_summary()
+        );
+        assert!(
+            b.wait_for(wait, |s| has_chat(s, |c| c.phase
+                == ChatPhase::AwaitingSafetyCode
+                && c.safety_code.is_some())),
+            "B did not reach AwaitingSafetyCode ({})",
+            b.safe_summary()
+        );
+        let codes_match = {
+            let sa = a.state.borrow();
+            let sb = b.state.borrow();
+            let code_a = sa.chats.first().and_then(|c| c.safety_code.as_deref());
+            let code_b = sb.chats.first().and_then(|c| c.safety_code.as_deref());
+            code_a.is_some() && code_a == code_b
+        };
+        assert!(
+            codes_match,
+            "invite safety codes did not match (A: {}; B: {})",
+            a.safe_summary(),
+            b.safe_summary()
+        );
+        let a_online_before = a
+            .state
+            .borrow()
+            .chats
+            .iter()
+            .any(|c| c.phase == ChatPhase::Online);
+        let b_online_before = b
+            .state
+            .borrow()
+            .chats
+            .iter()
+            .any(|c| c.phase == ChatPhase::Online);
+        assert!(
+            !a_online_before,
+            "A was Online before safety-code confirmation ({})",
+            a.safe_summary()
+        );
+        assert!(
+            !b_online_before,
+            "B was Online before safety-code confirmation ({})",
+            b.safe_summary()
+        );
+
+        // Both users confirm the matching safety code (first option is focused).
+        a.app.press("enter");
+        b.app.press("enter");
+        assert!(
+            a.wait_for(wait, |s| has_chat(s, |c| c.phase == ChatPhase::Online)),
+            "A did not reach Online ({})",
+            a.safe_summary()
+        );
+        assert!(
+            b.wait_for(wait, |s| has_chat(s, |c| c.phase == ChatPhase::Online)),
+            "B did not reach Online ({})",
+            b.safe_summary()
+        );
+
+        b.app.type_text(MSG_B_TO_A);
+        b.app.press("enter");
+        assert!(
+            a.wait_for(wait, |s| has_chat(s, |c| c
+                .messages
+                .iter()
+                .any(|m| !m.outgoing && m.body == MSG_B_TO_A))),
+            "A did not receive B's message ({})",
+            a.safe_summary()
+        );
+        assert!(
+            b.wait_for(wait, |s| has_chat(s, |c| c
+                .messages
+                .iter()
+                .any(|m| m.outgoing
+                    && m.body == MSG_B_TO_A
+                    && m.status == Some(DeliveryStatus::Delivered)))),
+            "B did not observe delivery of its message ({})",
+            b.safe_summary()
+        );
+
+        a.app.type_text(MSG_A_TO_B);
+        a.app.press("enter");
+        assert!(
+            b.wait_for(wait, |s| has_chat(s, |c| c
+                .messages
+                .iter()
+                .any(|m| !m.outgoing && m.body == MSG_A_TO_B))),
+            "B did not receive A's message ({})",
+            b.safe_summary()
+        );
+        assert!(
+            a.wait_for(wait, |s| has_chat(s, |c| c
+                .messages
+                .iter()
+                .any(|m| m.outgoing
+                    && m.body == MSG_A_TO_B
+                    && m.status == Some(DeliveryStatus::Delivered)))),
+            "A did not observe delivery of its message ({})",
+            a.safe_summary()
         );
 
         a.stop();

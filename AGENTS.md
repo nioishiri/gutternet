@@ -20,7 +20,10 @@ when your task needs them. Do not read every document in `docs/` up front.
   `<data-dir>/bridges.txt`) using the unmodified bundled `lyrebird` 0.10.0 from the
   pinned expert bundle (Snowflake, obfs4, WebTunnel, meek_lite); there is no bridges
   TUI panel and no `conjure-client`. Vault passphrase rekey works from the unlocked
-  UI (`Ctrl+K`); automated real-Tor E2E in CI is still missing.
+  UI (`Ctrl+K`). Automated real-Tor E2E tests and a manual/nightly workflow
+  (`.github/workflows/real-tor-e2e.yml`) exist; local Snowflake validation passed,
+  while the first GitHub Actions run and direct-Tor fresh-install verification
+  remain open (issue #9).
 - **Stack:** Rust (edition 2024, MSRV 1.88), official OpenTUI 0.9.19 Rust crates
   (native Zig renderer, no JavaScript; release archives build it video-free),
   isolated C Tor child process (system `tor` in dev; bundled unmodified Tor
@@ -57,6 +60,13 @@ bash scripts/verify-release.sh            # contents, checksums, versions, ldd, 
 Targeted tests: `cargo test -p gt-core`, `-p gt-relay`, `-p gt-tor`, `-p gt-store`,
 `-p gt-app`. `gt-tor`'s `tests/real_tor.rs` is `#[ignore]` and needs real Tor +
 network: `cargo test -p gt-tor --test real_tor -- --ignored --nocapture`.
+`gt-app` also has ignored real-Tor E2E tests (`real_tor_code_flow_end_to_end`,
+`real_tor_invite_flow_end_to_end`); with bundled Snowflake use
+`GUTTERNET_TOR_BIN=$PWD/vendor/tor-native/tor/tor`,
+`GUTTERNET_PT_BIN=$PWD/vendor/tor-native/tor/pluggable_transports/lyrebird`,
+`GUTTERNET_REAL_TOR_SNOWFLAKE=1` / `GUTTERNET_E2E_SNOWFLAKE=1`, and
+`cargo test -p gt-app real_tor -- --ignored --test-threads=1` (see
+`README.md` / `.github/workflows/real-tor-e2e.yml`).
 
 Local end-to-end demo (no anonymity, loopback TCP only):
 
@@ -123,8 +133,10 @@ licenses/     GPL-3.0.txt (shipped for Tor's GPL-mode expert-bundle binary)
 THIRD_PARTY_NOTICES.md  OpenTUI/Tor/lyrebird/Rust notices and Tor Corresponding Source links
 docs/releases/  release notes (v0.1.0-pre.1.md; required by release workflow)
 .cargo/       sets OPENTUI_LIB_DIR=vendor/opentui-native
-.github/      ci.yml (fmt, clippy, tests on Linux x64); release.yml (Ubuntu 24.04
-              Linux x64 package/verify; publishes GitHub pre-release on v* tags)
+.github/      ci.yml (fmt, clippy, tests on Linux x64); real-tor-e2e.yml
+              (manual/nightly ignored real-Tor E2E; direct or Snowflake mode);
+              release.yml (Ubuntu 24.04 Linux x64 package/verify; publishes
+              GitHub pre-release on v* tags)
 ```
 
 ## Task routing — read only what you need
@@ -262,28 +274,36 @@ instead of reading them whole. For large files, `rg` for the symbol first.
   The published `v0.1.0-pre.1` archive predates this bridge/`lyrebird` packaging;
   its release notes were not rewritten, and a new release is needed to ship it.
 - Tor network egress in the current dev sandbox stalls at 10% bootstrap on direct
-  Tor; bundled `lyrebird` Snowflake reached 100% in a local smoke. A manual
-  two-machine real-Tor E2E run (separate `snowflake-client`, baked-in default relay)
-  is recorded in GitHub issue #3; it has not been re-run with `--snowflake`, and it
-  is not automated in CI. Local `--local` E2E (code and invite flows, vault
-  creation/unlock, history, passphrase change with old-passphrase rejection after
-  restart, restart reconnect, outbox/reconnect) is covered by automated tests.
+  Tor; bundled `lyrebird` Snowflake reached 100% in a local smoke and in the ignored
+  real-Tor tests. Manual two-machine real-Tor E2E runs are recorded in GitHub
+  issue #3 (first with a separate `snowflake-client`, then re-run with the bundled
+  `lyrebird`/`--snowflake` path); the automated workflow has not yet been observed
+  on GitHub Actions and direct-Tor fresh-install verification remains open (issue
+  #9). Local `--local` E2E (code and invite flows, vault creation/unlock, history,
+  passphrase change with old-passphrase rejection after restart, restart reconnect,
+  outbox/reconnect) and the ignored real-Tor code/invite E2E tests are automated.
 - No offline store-and-forward, files, groups, multi-device, PQ, Tor client auth,
   bridges UI, or `conjure-client`.
-- Real Tor E2E is not automated in CI; `gt-app` has 46 tests (parsing/storage/reset,
-  bridge flag/file resolution, local outbox/reconnect, invite safety-code gating and
-  rejection, OpenTUI `TestApp` render and 80x24 layout tests, Ctrl+K rekey
-  validation/masking/busy/failure/ephemeral flows, clipboard copy helpers including a
-  headless write, English-render no-Cyrillic checks, and full local UI+backend
-  code-word and invite flows with vault/history/safety-code confirmation/rekey
-  persistence/restart reconnect), `gt-store` has 22, `gt-tor` has 57 unit tests
-  plus `fake_tor` (6), `mock_socks` (4) and an ignored `real_tor` test. CI runs fmt,
-  clippy and the default test suite on GitHub Actions.
-- GitHub tasks: #1 relay + `DEFAULT_RELAY`, #2 vault wiring, #4 out-of-box
-  packaging (self-contained Linux x86_64 release archive, first tagged pre-release
-  `v0.1.0-pre.1`), and #6 automated tests, localization and UX are implemented in
-  tree; #3 has bridge/PT support implemented in tree but stays open for real-Tor E2E
-  automation and a bridges UI; #5 offline mailbox + ratchet remains open.
+- Real Tor E2E is opt-in (ignored tests + manual/nightly workflow), not part of the
+  default PR CI; `gt-app` has 48 tests: 46 default tests plus 2 ignored real-Tor
+  E2E tests (parsing/storage/reset, bridge flag/file resolution, local
+  outbox/reconnect, invite safety-code gating and rejection, OpenTUI `TestApp`
+  render and 80x24 layout tests, Ctrl+K rekey validation/masking/busy/failure/
+  ephemeral flows, clipboard copy helpers including a headless write,
+  English-render no-Cyrillic checks, full local UI+backend code-word and invite
+  flows with vault/history/safety-code confirmation/rekey persistence/restart
+  reconnect, and real-Tor code/invite flows). `gt-store` has 22, `gt-tor` has 57
+  unit tests plus `fake_tor` (6), `mock_socks` (4) and an ignored bridge-aware
+  `real_tor` test. CI runs fmt, clippy and the default test suite on GitHub
+  Actions; `.github/workflows/real-tor-e2e.yml` runs the ignored tests manually or
+  nightly.
+- GitHub tasks: #1 relay + `DEFAULT_RELAY`, #2 vault wiring, #3 manual real-Tor E2E
+  + bridge/PT support, and #6 automated tests, localization and UX are
+  implemented/closed in tree; #4 out-of-box packaging (self-contained Linux x86_64
+  release archive, first tagged pre-release `v0.1.0-pre.1`) is implemented in tree
+  but stays open for the clean-machine check/new release shipping `lyrebird`; #9
+  tracks the remaining real-Tor automation items (first GitHub Actions run,
+  direct-Tor fresh installs); #5 offline mailbox + ratchet remains open.
   Signed/reproducible builds/attestations, config file, bridges UI, and
   non-linux-x64 releases remain unimplemented.
 

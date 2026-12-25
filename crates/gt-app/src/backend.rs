@@ -37,11 +37,35 @@ const DIRECT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(25);
 /// Retry interval for direct dials in production builds (~5 seconds).
 #[cfg(not(test))]
 const DIRECT_RETRY_INTERVAL: Duration = Duration::from_secs(5);
-/// Unit tests exercise reconnect logic without waiting full production delays.
+/// Default retry interval for direct dials in unit tests.
 #[cfg(test)]
 const DIRECT_RETRY_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Retry interval used by the direct supervisor.
+///
+/// Production builds always use the 5-second constant. Test builds allow the
+/// real-Tor end-to-end harness to select a calmer dial cadence through
+/// `GUTTERNET_TEST_DIRECT_RETRY_MS`; unset, invalid or zero values fall back to
+/// the 200ms test default.
+fn direct_retry_interval() -> Duration {
+    #[cfg(test)]
+    {
+        std::env::var("GUTTERNET_TEST_DIRECT_RETRY_MS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .filter(|ms| *ms > 0)
+            .map(Duration::from_millis)
+            .unwrap_or(DIRECT_RETRY_INTERVAL)
+    }
+    #[cfg(not(test))]
+    {
+        DIRECT_RETRY_INTERVAL
+    }
+}
+
 /// Short initial delay before the first dial, so a freshly published listener
-/// has time to start accepting. Retries after it use `DIRECT_RETRY_INTERVAL`.
+/// has time to start accepting. Retries after it use the configured direct
+/// retry interval.
 const DIRECT_INITIAL_DIAL_DELAY: Duration = Duration::from_millis(300);
 const MAX_MESSAGE_CHARS: usize = 4000;
 
@@ -1943,7 +1967,7 @@ async fn run_direct(
     let mut first_connect = true;
     let mut dial_interval = tokio::time::interval_at(
         tokio::time::Instant::now() + DIRECT_INITIAL_DIAL_DELAY,
-        DIRECT_RETRY_INTERVAL,
+        direct_retry_interval(),
     );
     dial_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 

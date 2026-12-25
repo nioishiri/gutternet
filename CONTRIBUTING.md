@@ -1,6 +1,6 @@
 # Contributing to GutterNet
 
-GutterNet is pre-alpha, unaudited research software. The protocol and internal APIs are still changing. Core protocol, vault, relay and Tor crates exist with tests, as does the OpenTUI client; vault wiring, localization, local UI+backend tests and self-contained Linux x86_64 release packaging exist in pre-alpha form (first tagged pre-release `v0.1.0-pre.1`, unsigned and not claimed reproducible). Bridge/pluggable-transport configuration via CLI/config files and the bundled `lyrebird` 0.10.0 exists in pre-alpha form. Automated real-Tor E2E in CI, passphrase rekey, a bridges UI, and signed/reproducible artifacts are still missing. Contributions are welcome, but expect review to focus first on correctness, security assumptions and documentation of limits rather than on new features.
+GutterNet is pre-alpha, unaudited research software. The protocol and internal APIs are still changing. Core protocol, vault, relay and Tor crates exist with tests, as does the OpenTUI client; vault wiring, localization, local UI+backend tests, ignored real-Tor E2E tests, a manual/nightly real-Tor workflow, and self-contained Linux x86_64 release packaging exist in pre-alpha form (first tagged pre-release `v0.1.0-pre.1`, unsigned and not claimed reproducible). Bridge/pluggable-transport configuration via CLI/config files and the bundled `lyrebird` 0.10.0 exists in pre-alpha form. A bridges UI, direct-Tor fresh-install verification, and signed/reproducible artifacts are still missing. Contributions are welcome, but expect review to focus first on correctness, security assumptions and documentation of limits rather than on new features.
 
 By participating, you agree that your contributions are licensed under AGPL-3.0-or-later (see [`LICENSE`](LICENSE)) and that you will follow the [Code of Conduct expectations](#code-of-conduct-expectations) below.
 
@@ -45,13 +45,22 @@ cargo run -p gt-app
   cargo clippy --workspace --all-targets -- -D warnings
   ```
 
-CI (`.github/workflows/ci.yml`) runs on Linux x64: it fetches the OpenTUI archive, then runs fmt, clippy and `cargo test --workspace --all-targets`. The release workflow (`.github/workflows/release.yml`) builds and verifies the video-free Linux x86_64 archive on `ubuntu-24.04` and publishes a GitHub pre-release on `v*` tag pushes (unsigned, not claimed reproducible). Keep both green. Tests that need a real `tor` binary and network access are marked `#[ignore]` and are not run in CI; run the real-Tor test explicitly when relevant:
+CI (`.github/workflows/ci.yml`) runs on Linux x64: it fetches the OpenTUI archive, then runs fmt, clippy and `cargo test --workspace --all-targets`. The release workflow (`.github/workflows/release.yml`) builds and verifies the video-free Linux x86_64 archive on `ubuntu-24.04` and publishes a GitHub pre-release on `v*` tag pushes (unsigned, not claimed reproducible). Keep both green. Tests that need a real `tor` binary and network access are marked `#[ignore]` and are not run in the default PR CI. Run them explicitly when relevant:
 
 ```sh
-cargo test -p gt-tor --test real_tor -- --ignored
+# gt-tor: bootstrap, onion publish/self-connect, restore, shutdown (bridge-aware)
+GUTTERNET_TOR_BIN="$PWD/vendor/tor-native/tor/tor" \
+GUTTERNET_PT_BIN="$PWD/vendor/tor-native/tor/pluggable_transports/lyrebird" \
+cargo test -p gt-tor --test real_tor -- --ignored --nocapture
+
+# gt-app: two clients + relay onion over real Tor (code and invite flows)
+GUTTERNET_TOR_BIN="$PWD/vendor/tor-native/tor/tor" \
+GUTTERNET_PT_BIN="$PWD/vendor/tor-native/tor/pluggable_transports/lyrebird" \
+GUTTERNET_TEST_DIRECT_RETRY_MS=5000 \
+cargo test -p gt-app real_tor -- --ignored --test-threads=1
 ```
 
-Real-Tor end-to-end testing in CI is still missing; a manual two-machine run is recorded in issue #3.
+Add `GUTTERNET_REAL_TOR_SNOWFLAKE=1` / `GUTTERNET_E2E_SNOWFLAKE=1` (or the corresponding `*_BRIDGES_FILE` variables) to use the bundled `lyrebird` Snowflake path when direct Tor is blocked; without them the tests use direct Tor. `.github/workflows/real-tor-e2e.yml` runs these ignored tests manually (`direct` or `snowflake`) and nightly; it is not part of PR CI. A manual two-machine run with bundled `lyrebird`/`--snowflake` is recorded in issue #3; the first GitHub Actions run and direct-Tor fresh-install verification remain open (issue #9).
 
 ### Release packaging (Linux x86_64)
 
@@ -85,7 +94,7 @@ bash scripts/verify-release.sh            # contents, checksums, versions, ldd, 
 
 Default unit tests should be fast, offline and hermetic. Tests that spawn `tor`, open real network connections, or take noticeable time must be opt-in (for example `#[ignore]` or an environment variable) and documented. See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the current test layers (protocol vectors, relay integration, vault tamper tests, Tor mock/real tests, app loopback mode).
 
-When adding protocol messages or crypto derivations, include fixed test vectors where the input is deterministic, plus negative tests (tampered frame, wrong role, oversized/truncated length, mismatched identity key, changed key rejection, wrong token). Tests must not require internet access or a real Tor binary to pass by default. `gt-app` currently has 44 tests covering parsing/storage/validation, bridge flag/config resolution, reset, local outbox/reconnect, invite safety-code gating, OpenTUI `TestApp` renders at 80x24, clipboard helpers, English-render no-Cyrillic checks and full local UI+backend code-word and invite flows; `gt-tor` covers Tor/`lyrebird` resolution and bridge torrc generation/validation. Automated two-instance real-Tor E2E in CI is still missing and would be a valuable contribution (a local smoke with bundled `lyrebird` Snowflake reached `Bootstrapped 100%` once, but the manual issue #3 run used a separate Snowflake client); any new persistence code needs vault round-trip/tamper tests.
+When adding protocol messages or crypto derivations, include fixed test vectors where the input is deterministic, plus negative tests (tampered frame, wrong role, oversized/truncated length, mismatched identity key, changed key rejection, wrong token). Tests must not require internet access or a real Tor binary to pass by default. `gt-app` currently has 48 tests: 46 default tests covering parsing/storage/validation, bridge flag/config resolution, reset, local outbox/reconnect, invite safety-code gating, OpenTUI `TestApp` renders at 80x24, clipboard helpers, English-render no-Cyrillic checks and full local UI+backend code-word and invite flows, plus two ignored real-Tor E2E tests (code and invite) that use real Tor, a relay onion and two clients; `gt-tor` covers Tor/`lyrebird` resolution and bridge torrc generation/validation, plus an ignored bridge-aware `real_tor` test. The automated `real-tor-e2e.yml` workflow runs the ignored tests manually/nightly; local Snowflake validation passed, and a manual two-machine run with bundled `lyrebird`/`--snowflake` is recorded in issue #3. The first GitHub Actions run and direct-Tor fresh-install verification remain open (issue #9); any new persistence code needs vault round-trip/tamper tests.
 
 ## DCO and pull requests
 

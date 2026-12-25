@@ -1,0 +1,83 @@
+name: Real Tor E2E
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Tor transport mode
+        required: true
+        default: direct
+        type: choice
+        options:
+          - direct
+          - snowflake
+  schedule:
+    - cron: "23 3 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: real-tor-e2e
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  real-tor-e2e:
+    name: Real Tor E2E (Linux x64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GUTTERNET_TOR_BIN: ${{ github.workspace }}/vendor/tor-native/tor/tor
+      GUTTERNET_PT_BIN: ${{ github.workspace }}/vendor/tor-native/tor/pluggable_transports/lyrebird
+      GUTTERNET_REAL_TOR_BOOTSTRAP_TIMEOUT_SECS: "240"
+      GUTTERNET_REAL_TOR_CONNECT_TIMEOUT_SECS: "180"
+      GUTTERNET_E2E_BOOTSTRAP_TIMEOUT_SECS: "300"
+      GUTTERNET_E2E_WAIT_TIMEOUT_SECS: "240"
+      GUTTERNET_TEST_DIRECT_RETRY_MS: "5000"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install unzip
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends unzip
+      - name: Fetch pinned OpenTUI native library
+        run: bash scripts/fetch-opentui.sh
+      - name: Fetch pinned Tor runtime
+        run: bash scripts/fetch-tor.sh
+      - name: Select Tor transport
+        env:
+          E2E_MODE: ${{ github.event.inputs.mode || 'direct' }}
+        run: |
+          case "${E2E_MODE}" in
+            direct)
+              ;;
+            snowflake)
+              echo "GUTTERNET_REAL_TOR_SNOWFLAKE=1" >> "${GITHUB_ENV}"
+              echo "GUTTERNET_E2E_SNOWFLAKE=1" >> "${GITHUB_ENV}"
+              ;;
+            *)
+              echo "Unsupported mode: ${E2E_MODE}" >&2
+              exit 1
+              ;;
+          esac
+          echo "Selected Tor transport: ${E2E_MODE}" >> "${GITHUB_STEP_SUMMARY}"
+      - name: gt-tor real Tor test
+        timeout-minutes: 35
+        run: cargo test --locked -p gt-tor --test real_tor -- --ignored --test-threads=1
+      - name: gt-app real Tor end-to-end test
+        timeout-minutes: 30
+        run: cargo test --locked -p gt-app real_tor -- --ignored --test-threads=1
+      - name: Write summary
+        if: always()
+        env:
+          E2E_MODE: ${{ github.event.inputs.mode || 'direct' }}
+        run: |
+          {
+            echo "### Real Tor E2E"
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Transport: \`${E2E_MODE}\`"
+            echo "- Result: \`${{ job.status }}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
