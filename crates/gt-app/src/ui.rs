@@ -3119,6 +3119,10 @@ mod tests {
         )
     }
 
+    fn latest_chat(state: &UiState) -> Option<&ChatView> {
+        state.chats.last()
+    }
+
     fn has_chat(state: &UiState, predicate: impl Fn(&ChatView) -> bool) -> bool {
         state.chats.iter().any(predicate)
     }
@@ -4014,45 +4018,112 @@ mod tests {
         a.wait_tor_ready(wait);
         b.wait_tor_ready(wait);
 
-        // A: welcome menu -> Create code (first option).
-        a.app.press("enter");
-        assert!(
-            a.wait_for(wait, |s| has_chat(s, |c| c.code.is_some()
-                && c.phase == ChatPhase::WaitingPeer)),
-            "A did not create a pairing code ({})",
-            a.safe_summary()
-        );
-        let code = {
-            let state = a.state.borrow();
-            state.chats.first().and_then(|c| c.code.clone())
-        };
-        let Some(code) = code else {
-            panic!("A pairing code missing ({})", a.safe_summary());
-        };
+        // Tor can occasionally fail the first relay join on a freshly
+        // published onion descriptor; retry with a fresh code instead of
+        // treating a transient closed chat as a protocol failure.
+        let mut paired = false;
+        for attempt in 0..3 {
+            if attempt > 0 {
+                a.app.press("escape");
+                b.app.press("escape");
+                assert!(
+                    a.wait_for(Duration::from_secs(5), |s| s.panel == Panel::Welcome
+                        && s.active_chat.is_none()),
+                    "A did not return to the welcome panel ({})",
+                    a.safe_summary()
+                );
+                assert!(
+                    b.wait_for(Duration::from_secs(5), |s| s.panel == Panel::Welcome
+                        && s.active_chat.is_none()),
+                    "B did not return to the welcome panel ({})",
+                    b.safe_summary()
+                );
+            }
 
-        // B: welcome menu -> Enter code (second option), paste the code.
-        b.app.press("down");
-        b.app.press("enter");
-        b.app.type_text(&code);
-        b.app.press("enter");
+            // A: welcome menu -> Create code (first option).
+            a.app.press("enter");
+            assert!(
+                a.wait_for(wait, |s| latest_chat(s).is_some_and(
+                    |c| c.code.is_some() && c.phase == ChatPhase::WaitingPeer
+                )),
+                "A did not create a pairing code ({})",
+                a.safe_summary()
+            );
+            let code = {
+                let state = a.state.borrow();
+                latest_chat(&state).and_then(|c| c.code.clone())
+            };
+            let Some(code) = code else {
+                panic!("A pairing code missing ({})", a.safe_summary());
+            };
 
+            // B: welcome menu -> Enter code (second option), paste the code.
+            b.app.press("down");
+            b.app.press("enter");
+            b.app.type_text(&code);
+            b.app.press("enter");
+
+            let b_done = b.wait_for(wait, |sb| {
+                let b_phase = latest_chat(sb).map(|c| c.phase);
+                let a_phase = a.state.borrow().chats.last().map(|c| c.phase);
+                matches!(b_phase, Some(ChatPhase::AwaitingSas | ChatPhase::Closed))
+                    || matches!(a_phase, Some(ChatPhase::Closed))
+            });
+            if !b_done {
+                panic!(
+                    "pairing attempt timed out before SAS/Closed (A: {}; B: {})",
+                    a.safe_summary(),
+                    b.safe_summary()
+                );
+            }
+            let b_phase = b.state.borrow().chats.last().map(|c| c.phase);
+            if b_phase == Some(ChatPhase::Closed)
+                || a.state.borrow().chats.last().map(|c| c.phase) == Some(ChatPhase::Closed)
+            {
+                continue;
+            }
+
+            let a_done = a.wait_for(wait, |sa| {
+                matches!(
+                    latest_chat(sa).map(|c| c.phase),
+                    Some(ChatPhase::AwaitingSas | ChatPhase::Closed)
+                )
+            });
+            if !a_done {
+                panic!(
+                    "A did not reach SAS/Closed after B joined (A: {}; B: {})",
+                    a.safe_summary(),
+                    b.safe_summary()
+                );
+            }
+            if a.state.borrow().chats.last().map(|c| c.phase) == Some(ChatPhase::Closed) {
+                continue;
+            }
+            let sas_ready = {
+                let sa = a.state.borrow();
+                let sb = b.state.borrow();
+                latest_chat(&sa)
+                    .is_some_and(|c| c.phase == ChatPhase::AwaitingSas && c.sas.is_some())
+                    && latest_chat(&sb)
+                        .is_some_and(|c| c.phase == ChatPhase::AwaitingSas && c.sas.is_some())
+            };
+            if sas_ready {
+                paired = true;
+                break;
+            }
+        }
         assert!(
-            a.wait_for(wait, |s| has_chat(s, |c| c.phase == ChatPhase::AwaitingSas
-                && c.sas.is_some())),
-            "A did not reach AwaitingSas ({})",
-            a.safe_summary()
-        );
-        assert!(
-            b.wait_for(wait, |s| has_chat(s, |c| c.phase == ChatPhase::AwaitingSas
-                && c.sas.is_some())),
-            "B did not reach AwaitingSas ({})",
+            paired,
+            "code pairing did not reach AwaitingSas after 3 attempts (A: {}; B: {})",
+            a.safe_summary(),
             b.safe_summary()
         );
+
         let sas_match = {
             let sa = a.state.borrow();
             let sb = b.state.borrow();
-            let sas_a = sa.chats.first().and_then(|c| c.sas.as_deref());
-            let sas_b = sb.chats.first().and_then(|c| c.sas.as_deref());
+            let sas_a = latest_chat(&sa).and_then(|c| c.sas.as_deref());
+            let sas_b = latest_chat(&sb).and_then(|c| c.sas.as_deref());
             sas_a.is_some() && sas_a == sas_b
         };
         assert!(
@@ -4066,13 +4137,17 @@ mod tests {
         a.app.press("enter");
         b.app.press("enter");
         assert!(
-            a.wait_for(wait, |s| has_chat(s, |c| c.phase == ChatPhase::Online)),
-            "A did not reach Online ({})",
-            a.safe_summary()
+            a.wait_for(wait, |s| latest_chat(s)
+                .is_some_and(|c| c.phase == ChatPhase::Online)),
+            "A did not reach Online (A: {}; B: {})",
+            a.safe_summary(),
+            b.safe_summary()
         );
         assert!(
-            b.wait_for(wait, |s| has_chat(s, |c| c.phase == ChatPhase::Online)),
-            "B did not reach Online ({})",
+            b.wait_for(wait, |s| latest_chat(s)
+                .is_some_and(|c| c.phase == ChatPhase::Online)),
+            "B did not reach Online (A: {}; B: {})",
+            a.safe_summary(),
             b.safe_summary()
         );
 
