@@ -6,7 +6,7 @@ GutterNet is **pre-alpha and has not been independently audited**. It is not rea
 
 | Version | Supported |
 |---|---|
-| `0.1.x` (pre-alpha, `main` branch and `0.1.0-pre.1` pre-release) | Best effort only. The first tagged pre-release `v0.1.0-pre.1` is pre-alpha, unsigned, and provided best effort; no stable release has been published. Security fixes land on `main`. |
+| `0.1.x` (pre-alpha, `main` branch and the `0.1.0-pre.2` / `0.1.0-pre.1` pre-releases) | Best effort only. The tagged pre-releases are pre-alpha, unsigned, and provided best effort; no stable release has been published. Security fixes land on `main`. |
 | Older than `0.1.x` | No. |
 
 There are no backports and no LTS branches. Release archives are unsigned and no reproducible builds or attestations are claimed. Do not assume a release or commit is fixed until a GitHub Security Advisory or release note says so.

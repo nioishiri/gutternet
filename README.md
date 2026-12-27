@@ -4,16 +4,16 @@
 
 GutterNet is a terminal peer-to-peer messenger that minimizes metadata by running over Tor. Two peers pair with a short human-readable code, run a password-authenticated key exchange through an untrusted rendezvous relay, and then talk directly over a Noise-encrypted onion-to-onion channel. There is no account, phone number, email address, or server-side inbox.
 
-The protocol is a working draft ([`docs/PROTOCOL.md`](docs/PROTOCOL.md)). The client and core crates exist, with tests for the protocol, relay, vault and Tor layers, and the encrypted local vault is wired into the client for verified contacts, pins, keys and optional history. The first tagged pre-release, `v0.1.0-pre.1`, packages the client for Linux x86_64 with a pinned Tor runtime (the published archive predates the bridge/`lyrebird` packaging now in the release scripts); no external audit has happened, and the only default public relay is a single best-effort pre-alpha onion service. Anything marked *planned* is not implemented yet. Do not treat this as production software, and do not rely on it for anonymity.
+The protocol is a working draft ([`docs/PROTOCOL.md`](docs/PROTOCOL.md)). The client and core crates exist, with tests for the protocol, relay, vault and Tor layers, and the encrypted local vault is wired into the client for verified contacts, pins, keys and optional history. Pre-release archives for Linux x86_64 package the client with a pinned Tor runtime and bundled `lyrebird` (`v0.1.0-pre.2`; the earlier `v0.1.0-pre.1` archive predates the bridge/`lyrebird` packaging); no external audit has happened, and the only default public relay is a single best-effort pre-alpha onion service. Anything marked *planned* is not implemented yet. Do not treat this as production software, and do not rely on it for anonymity.
 
 ## Current status
 
 - **Pre-alpha, no stable release, no external security audit.** Pre-release archives are unsigned; the wire format, on-disk format and CLI may change without notice.
-- **Pre-release archive (Linux x86_64, v0.1.0-pre.1):** self-contained `gutternet` + `gutternet-relay` archive with a pinned, unmodified Tor 0.4.9.18 runtime, OpenTUI 0.9.19 built from source without video/FFmpeg, and third-party notices. The published `v0.1.0-pre.1` archive predates the bridge/`lyrebird` packaging now in the release scripts, so a new release is required to ship unmodified `lyrebird` 0.10.0. See [`docs/releases/v0.1.0-pre.1.md`](docs/releases/v0.1.0-pre.1.md).
+- **Pre-release archive (Linux x86_64, v0.1.0-pre.2):** self-contained `gutternet` + `gutternet-relay` archive with a pinned, unmodified Tor 0.4.9.18 runtime, unmodified `lyrebird` 0.10.0 under `tor/pluggable_transports/lyrebird`, OpenTUI 0.9.19 built from source without video/FFmpeg, and third-party notices (including `licenses/tor/lyrebird.txt`). It supersedes the earlier `v0.1.0-pre.1` archive, which predates `lyrebird` packaging, Ctrl+K rekey and automated real-Tor E2E. See [`docs/releases/v0.1.0-pre.2.md`](docs/releases/v0.1.0-pre.2.md).
 - **Implemented and tested:** `gt-core` (pairing codes, framing, SPAKE2, sealed hello, SAS, Noise XX channel, invites), `gt-relay` (relay server/client), `gt-store` (encrypted vault container and unlocked session API), `gt-tor` (isolated C Tor child process, SOCKS5, v3 onion services via Tor's ControlPort, optional bridge/pluggable-transport configuration via bundled `lyrebird` with a public Snowflake preset), and `gt-app` (OpenTUI frontend, async backend, CLI including bridge flags, encrypted vault integration with persistent verified contacts/pins/keys, optional history, saved-contact reconnect).
 - **Default rendezvous relay:** a single best-effort public onion relay is baked in as `DEFAULT_RELAY` for code-word pairing; `--relay` and `GUTTERNET_RELAY` override it, and invite mode needs no relay. There is no high availability and no public uptime guarantee.
 - **UI language and UX:** Russian by default, English with `--lang en` or `GUTTERNET_LANG=en`; `gt-app` UI strings live in `crates/gt-app/src/i18n.rs`. The layout is tested at 80x24, Ctrl+C copies the displayed pairing code, invite link, SAS or invite safety code on the corresponding panels, Ctrl+K opens the vault passphrase-change panel in an unlocked persistent vault, and Ctrl+Q still quits.
-- **Not yet shipped:** a new tagged release to ship the bridge/`lyrebird` packaging and clean-machine verification (issue #4), a bridges UI (bridge configuration is CLI/config-file only), and signed/reproducible release artifacts or attestations. Automated real-Tor E2E passed in direct mode on GitHub Actions (2026-12-25, run 51817443509) and locally through Snowflake; it remains opt-in, not part of PR CI, and depends on the public Tor network.
+- **Not yet done:** clean-machine verification of the `v0.1.0-pre.2` release and publication of its tag (issue #4), a bridges UI (bridge configuration is CLI/config-file only), and signed/reproducible release artifacts or attestations. Automated real-Tor E2E passed in direct mode on GitHub Actions (2026-12-25, run 51817443509) and locally through Snowflake; it remains opt-in, not part of PR CI, and depends on the public Tor network.
 - **Design target for v1:** 1:1 text chat, both peers online, Linux x86_64 first.
 - **Planned, not in v1:** offline delivery / store-and-forward mailboxes, file transfer, group chats, multi-device support, post-quantum hybrids, Tor client authorization for chat onion services, bridges UI, cover traffic.
 - The code-word flow uses SPAKE2 and a manually compared SAS; the invite flow skips SPAKE2 and relies on a secret onion address plus a one-time token. See [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) for the boundaries.
@@ -129,16 +129,16 @@ licenses/     tracked third-party license texts needed by release archives (GPL-
 
 ## Release archive (Linux x86_64)
 
-The first pre-alpha pre-release is `v0.1.0-pre.1` (unsigned, unaudited):
+The current pre-alpha pre-release is `v0.1.0-pre.2` (unsigned, unaudited):
 
 ```sh
-tar -xzf gutternet-0.1.0-pre.1-linux-x64.tar.gz
-cd gutternet-0.1.0-pre.1-linux-x64
+tar -xzf gutternet-0.1.0-pre.2-linux-x64.tar.gz
+cd gutternet-0.1.0-pre.2-linux-x64
 sha256sum -c SHA256SUMS
 ./gutternet --ephemeral
 ```
 
-The archive built by the current release scripts contains `gutternet`, `gutternet-relay`, the pinned Tor runtime and unmodified `lyrebird` 0.10.0 under `tor/`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `licenses/` and documentation (the published `v0.1.0-pre.1` archive predates the bridge/`lyrebird` packaging). It needs no Rust toolchain, Bun or system Tor — only Linux x86_64 with a modern glibc and zlib runtime (built on Ubuntu 24.04). Tor selection order is `--tor-bin`, then `GUTTERNET_TOR_BIN`, then the bundled `tor/tor` next to the executable, then `tor` from `PATH`. When bridges are configured, `lyrebird` selection order is `--pt-bin`, then `GUTTERNET_PT_BIN`, then the bundled `tor/pluggable_transports/lyrebird`, then `lyrebird` from `PATH`. See [`docs/releases/v0.1.0-pre.1.md`](docs/releases/v0.1.0-pre.1.md) for details and limits (the notes predate bridge/`lyrebird` packaging).
+The archive contains `gutternet`, `gutternet-relay`, the pinned Tor runtime and unmodified `lyrebird` 0.10.0 under `tor/`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `licenses/` and documentation. It needs no Rust toolchain, Bun or system Tor — only Linux x86_64 with a modern glibc and zlib runtime (built on Ubuntu 24.04). Tor selection order is `--tor-bin`, then `GUTTERNET_TOR_BIN`, then the bundled `tor/tor` next to the executable, then `tor` from `PATH`. When bridges are configured, `lyrebird` selection order is `--pt-bin`, then `GUTTERNET_PT_BIN`, then the bundled `tor/pluggable_transports/lyrebird`, then `lyrebird` from `PATH`. See [`docs/releases/v0.1.0-pre.2.md`](docs/releases/v0.1.0-pre.2.md) for details and limits, and [`docs/releases/v0.1.0-pre.1.md`](docs/releases/v0.1.0-pre.1.md) for the earlier archive.
 
 ## Getting started (development)
 
