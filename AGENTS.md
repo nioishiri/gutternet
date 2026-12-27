@@ -305,9 +305,13 @@ instead of reading them whole. For large files, `rg` for the symbol first.
   E2E (workflow passed direct mode on 2026-12-25) are implemented/closed in tree;
   #4 out-of-box packaging (self-contained Linux x86_64 release archive, first tagged
   pre-release `v0.1.0-pre.1`) is implemented in tree but stays open for the
-  clean-machine check/new tagged release shipping `lyrebird`; #5 offline mailbox +
-  ratchet remains open. Signed/reproducible builds/attestations, config file,
-  bridges UI, and non-linux-x64 releases remain unimplemented.
+  clean-machine check/new tagged release shipping `lyrebird`; #5 offline mailbox and
+  #11 Double Ratchet remain open (split from the original combined #5); #10 protocol
+  hardening/assurance, #12 format versioning/migration, #13 contact/history
+  management, #14 config/data-dir, #15 invite token rotation/listener lifetime, and
+  #16 `TorBackend` trait track the post-MVP roadmap additions. Signed/reproducible
+  builds/attestations, general config file, bridges UI, and non-linux-x64 releases
+  remain unimplemented.
 
 ## Change checklist
 
