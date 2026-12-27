@@ -13,10 +13,10 @@ when your task needs them. Do not read every document in `docs/` up front.
   Russian by default with English via `--lang en` / `GUTTERNET_LANG=en`.
   Self-contained Linux x86_64 release packaging exists (workspace version
   `0.1.0-pre.2`; first tagged pre-release `v0.1.0-pre.1` published, and
-  `v0.1.0-pre.2` prepared with fresh release notes; artifacts unsigned and not
-  claimed reproducible; the published `v0.1.0-pre.1` archive predates the
-  bridge/`lyrebird` packaging, Ctrl+K rekey and automated real-Tor E2E, so the
-  `v0.1.0-pre.2` tag still needs to be published and clean-machine verified). Tor
+  `v0.1.0-pre.2` published with fresh release notes; artifacts unsigned and not
+  claimed reproducible; the `v0.1.0-pre.1` archive predates the
+  bridge/`lyrebird` packaging, Ctrl+K rekey and automated real-Tor E2E, and
+  clean-machine verification of `v0.1.0-pre.2` is still pending). Tor
   bridges/pluggable transports are supported
   via CLI/config (`--snowflake`, `--bridge`, `--bridges-file`,
   `<data-dir>/bridges.txt`) using the unmodified bundled `lyrebird` 0.10.0 from the
@@ -263,7 +263,7 @@ instead of reading them whole. For large files, `rg` for the symbol first.
   single in-memory instance with no HA or uptime guarantee. Code-word mode still
   works in `--local` only with a loopback relay.
 - Self-contained Linux x86_64 release packaging exists for `0.1.0-pre.2`: first
-  tagged pre-release `v0.1.0-pre.1` published and `v0.1.0-pre.2` prepared with
+  tagged pre-release `v0.1.0-pre.1` published and `v0.1.0-pre.2` published with
   fresh release notes, unsigned and not claimed reproducible. Archives bundle
   unmodified Tor 0.4.9.18 and `lyrebird` 0.10.0
   (tor-expert-bundle 16.0.4, with OpenSSL/libevent libs, geoip and lyrebird notices)
@@ -272,14 +272,16 @@ instead of reading them whole. For large files, `rg` for the symbol first.
   (or `--tor-bin`/`GUTTERNET_TOR_BIN`) and system `lyrebird` unless `--pt-bin`/
   `GUTTERNET_PT_BIN` is set. Release CI builds on Ubuntu 24.04 (glibc 2.39); local
   packaging check passed on Ubuntu 26.04 (glibc 2.43) for the earlier pre-release
-  and the prepared `v0.1.0-pre.2` package/verify (bundled Tor starts and GEOIP is
-  parsed; clean-machine verification remains open in issue #4). A local smoke of
+  and the published `v0.1.0-pre.2` package/verify (bundled Tor starts and GEOIP is
+  parsed; clean-machine verification remains open in issue #4; published release
+  tarball SHA-256 `e3d8edcc9207031133273cc1fa8a4a708b8de8070842a9d4a2431eb84e6e0fb9`
+  downloaded and passed `verify-release.sh`). A local smoke of
   the bundled `lyrebird` Snowflake transport reached
   Bootstrapped 100% where direct Tor is blocked. `conjure-client` is not shipped.
   The published `v0.1.0-pre.1` archive predates this bridge/`lyrebird` packaging;
-  its release notes were not rewritten, and the prepared `v0.1.0-pre.2` release
-  (notes in `docs/releases/v0.1.0-pre.2.md`) still needs its tag published and
-  clean-machine verification (issue #4).
+  its release notes were not rewritten, and the published `v0.1.0-pre.2` release
+  (notes in `docs/releases/v0.1.0-pre.2.md`) still needs clean-machine
+  verification (issue #4).
 - Tor network egress in the current dev sandbox stalls at 10% bootstrap on direct
   Tor; bundled `lyrebird` Snowflake reached 100% in a local smoke and in the ignored
   real-Tor tests. The opt-in real-Tor workflow passed in direct mode on GitHub
@@ -311,9 +313,8 @@ instead of reading them whole. For large files, `rg` for the symbol first.
   + bridge/PT support, #6 automated tests/localization/UX, and #9 automated real-Tor
   E2E (workflow passed direct mode on 2026-12-25) are implemented/closed in tree;
   #4 out-of-box packaging (self-contained Linux x86_64 release archive,
-  `v0.1.0-pre.1` published) is implemented in tree and `v0.1.0-pre.2` is prepared
-  with notes; it stays open for the clean-machine check/publication of the new tag
-  shipping `lyrebird`; #5 offline mailbox and
+  `v0.1.0-pre.1` and `v0.1.0-pre.2` published) is implemented in tree; it stays
+  open for the clean-machine check of the published tag shipping `lyrebird`; #5 offline mailbox and
   #11 Double Ratchet remain open (split from the original combined #5); #10 protocol
   hardening/assurance, #12 format versioning/migration, #13 contact/history
   management, #14 config/data-dir, #15 invite token rotation/listener lifetime, and
