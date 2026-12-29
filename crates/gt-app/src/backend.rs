@@ -88,6 +88,13 @@ struct NetworkTimeouts {
     max_handshake_candidates: usize,
     /// Non-blocking pause before accepting again after a listener `accept` error.
     accept_backoff: Duration,
+    /// Period between application `Ping` frames on an established `Online` session.
+    ping_interval: Duration,
+    /// Maximum time without any valid inbound Noise transport message before
+    /// closing the connection and going back to `Offline` reconnect.
+    idle_timeout: Duration,
+    /// Maximum time allowed for a single network frame write before closing.
+    write_timeout: Duration,
 }
 
 impl Default for NetworkTimeouts {
@@ -98,6 +105,9 @@ impl Default for NetworkTimeouts {
             handshake_timeout: DIRECT_HANDSHAKE_TIMEOUT,
             max_handshake_candidates: MAX_HANDSHAKE_CANDIDATES,
             accept_backoff: ACCEPT_ERROR_BACKOFF,
+            ping_interval: Duration::from_secs(15),
+            idle_timeout: Duration::from_secs(45),
+            write_timeout: Duration::from_secs(15),
         }
     }
 }
@@ -2032,6 +2042,20 @@ async fn dial_connection(
     .context("outbound AUTH/Noise handshake timeout")?
 }
 
+/// Serialize one already-sealed frame with a write timeout. On timeout or error
+/// the caller must drop the connection and reconnect with a fresh Noise session:
+/// a partial or unwritten frame leaves transport state unusable.
+async fn write_frame_bounded<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    data: &[u8],
+    write_timeout: Duration,
+) -> Result<()> {
+    timeout(write_timeout, write_frame(writer, data))
+        .await
+        .context("write timeout")?
+        .context("write frame")
+}
+
 fn is_identity_mismatch(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         matches!(
@@ -2039,6 +2063,18 @@ fn is_identity_mismatch(err: &anyhow::Error) -> bool {
             Some(CoreError::IdentityMismatch)
         )
     })
+}
+
+/// Aborts the spawned socket reader task whenever the owning `run_direct`
+/// future or connected-loop iteration drops it. Without this, aborting a chat
+/// task (`Shutdown`, `CancelPairing`, reset) would leave a detached reader task
+/// holding `read_half` open so the peer never sees EOF.
+struct ReaderTaskGuard(JoinHandle<()>);
+
+impl Drop for ReaderTaskGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 struct DirectContext {
@@ -2265,7 +2301,7 @@ async fn run_direct(
         } = acquired;
         let (mut read_half, mut write_half) = tokio::io::split(stream);
         let (frame_tx, mut frame_rx) = unbounded_channel::<std::result::Result<Vec<u8>, String>>();
-        let reader = tokio::spawn(async move {
+        let reader = ReaderTaskGuard(tokio::spawn(async move {
             loop {
                 match read_frame(&mut read_half, DIRECT_FRAME_MAX).await {
                     Ok(frame) => {
@@ -2279,7 +2315,7 @@ async fn run_direct(
                     }
                 }
             }
-        });
+        }));
 
         update(
             tx,
@@ -2317,7 +2353,9 @@ async fn run_direct(
                     break;
                 }
             };
-            if let Err(err) = write_frame(&mut write_half, &sealed).await {
+            if let Err(err) =
+                write_frame_bounded(&mut write_half, &sealed, timeouts.write_timeout).await
+            {
                 write_failed = Some(lang.send_error(err));
                 break;
             }
@@ -2328,6 +2366,18 @@ async fn run_direct(
         }
 
         // ---- Connected loop -----------------------------------------------------
+        // Liveness rule: any Noise-authenticated inbound transport message
+        // (Text, Ack, Ping or Pong) proves peer activity; Pong replies are not
+        // matched one-to-one to Pings. Periodic Ping traffic also keeps a quiet
+        // healthy peer's idle timer refreshed in both directions.
+        let mut liveness_sleep: Pin<Box<Sleep>> =
+            Box::pin(tokio::time::sleep(timeouts.idle_timeout));
+        let mut ping_timer = tokio::time::interval_at(
+            Instant::now() + timeouts.ping_interval,
+            timeouts.ping_interval.max(Duration::from_millis(1)),
+        );
+        ping_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
         let mut disconnect: Option<String> = write_failed;
         while disconnect.is_none() {
             tokio::select! {
@@ -2343,7 +2393,9 @@ async fn run_direct(
                                 Ok(sealed) => sealed,
                                 Err(err) => { disconnect = Some(lang.encryption_error(err)); continue; }
                             };
-                            if let Err(err) = write_frame(&mut write_half, &sealed).await {
+                            if let Err(err) =
+                                write_frame_bounded(&mut write_half, &sealed, timeouts.write_timeout).await
+                            {
                                 disconnect = Some(lang.send_error(err));
                                 // Keep the message so it is retried after reconnecting.
                                 unacked.push_back(msg);
@@ -2353,11 +2405,29 @@ async fn run_direct(
                             update(tx, chat_id, ChatUpdate::Sent { ids: vec![id] });
                         }
                         None => {
-                            reader.abort();
+                            drop(reader);
                             return Ok(());
                         }
                         Some(ChatTaskCommand::ConfirmSas(_))
                         | Some(ChatTaskCommand::ConfirmSafetyCode(_)) => {}
+                    }
+                }
+                _ = liveness_sleep.as_mut() => {
+                    disconnect = Some(lang.tr(Key::ErrLivenessTimeout).to_string());
+                }
+                _ = ping_timer.tick() => {
+                    let data = match serde_json::to_vec(&ChatMessage::Ping) {
+                        Ok(data) => data,
+                        Err(err) => { disconnect = Some(lang.serialization_error(err)); continue; }
+                    };
+                    let sealed = match channel.seal(&data) {
+                        Ok(sealed) => sealed,
+                        Err(err) => { disconnect = Some(lang.encryption_error(err)); continue; }
+                    };
+                    if let Err(err) =
+                        write_frame_bounded(&mut write_half, &sealed, timeouts.write_timeout).await
+                    {
+                        disconnect = Some(lang.send_error(err));
                     }
                 }
                 frame = frame_rx.recv() => {
@@ -2367,6 +2437,7 @@ async fn run_direct(
                                 Ok(plain) => plain,
                                 Err(err) => { disconnect = Some(lang.decryption_error(err)); continue; }
                             };
+                            liveness_sleep.as_mut().reset(Instant::now() + timeouts.idle_timeout);
                             let msg: ChatMessage = match serde_json::from_slice(&plain) {
                                 Ok(msg) => msg,
                                 Err(err) => { disconnect = Some(lang.message_format_error(err)); continue; }
@@ -2377,7 +2448,9 @@ async fn run_direct(
                                     let ack = ChatMessage::Ack { id };
                                     if let Ok(data) = serde_json::to_vec(&ack)
                                         && let Ok(sealed) = channel.seal(&data)
-                                        && write_frame(&mut write_half, &sealed).await.is_err()
+                                        && write_frame_bounded(&mut write_half, &sealed, timeouts.write_timeout)
+                                            .await
+                                            .is_err()
                                     {
                                         disconnect = Some(
                                             lang.tr(Key::ErrAckSendFailed).to_string(),
@@ -2391,8 +2464,11 @@ async fn run_direct(
                                 ChatMessage::Ping => {
                                     if let Ok(data) = serde_json::to_vec(&ChatMessage::Pong)
                                         && let Ok(sealed) = channel.seal(&data)
+                                        && let Err(err) =
+                                            write_frame_bounded(&mut write_half, &sealed, timeouts.write_timeout)
+                                                .await
                                     {
-                                        let _ = write_frame(&mut write_half, &sealed).await;
+                                        disconnect = Some(lang.send_error(err));
                                     }
                                 }
                                 ChatMessage::Pong => {}
@@ -2404,7 +2480,8 @@ async fn run_direct(
                 }
             }
         }
-        reader.abort();
+        drop(reader);
+        drop(write_half);
         let reason = disconnect.unwrap_or_else(|| lang.tr(Key::ErrConnectionLost).to_string());
         tracing::debug!(chat_id, reason = %reason, "direct connection closed; retrying");
         update(
@@ -3764,5 +3841,524 @@ mod tests {
         assert!(timeout(Duration::from_secs(2), task).await.unwrap().is_ok());
 
         relay_task.abort();
+    }
+
+    fn saved_listener_fixture(id_a: &Identity, id_b: &Identity, prologue: [u8; 32]) -> SavedChat {
+        SavedChat {
+            id: "saved-liveness".into(),
+            title: "Liveness".into(),
+            mode: ChatMode::Code,
+            role: SavedRole::Listener,
+            identity_private: id_a.private_bytes(),
+            peer_identity: id_b.public_bytes(),
+            peer_host: String::new(),
+            peer_port: 0,
+            prologue,
+            local_onion: Some(SavedOnion {
+                host: "127.0.0.1".into(),
+                advertised_port: free_loopback_port(),
+                private_key: None,
+            }),
+            messages: Vec::new(),
+        }
+    }
+
+    async fn wait_saved_listener_bound(rx: &mut UnboundedReceiver<InternalEvent>) {
+        wait_chat_update(rx, |u| {
+            matches!(
+                u,
+                ChatUpdate::Phase { phase: ChatPhase::Offline, status_text }
+                    if status_text == Lang::English.tr(Key::StatusSavedListenerWaiting)
+            )
+        })
+        .await;
+    }
+
+    async fn wait_tcp_drained_and_closed(stream: &mut BoxStream, label: &str) {
+        let mut buf = [0u8; 256];
+        let res = timeout(Duration::from_secs(3), async {
+            loop {
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => continue,
+                }
+            }
+        })
+        .await;
+        assert!(res.is_ok(), "{label}: peer socket was not closed by peer");
+    }
+
+    #[tokio::test]
+    async fn silent_half_open_peer_liveness_timeout_goes_offline_and_reconnects() {
+        let id_a = Identity::generate().unwrap();
+        let id_b = Identity::generate().unwrap();
+        let prologue = [42u8; 32];
+        let saved_a = saved_listener_fixture(&id_a, &id_b, prologue);
+        let port = saved_a.local_onion.as_ref().unwrap().advertised_port;
+        let timeouts = NetworkTimeouts {
+            ping_interval: Duration::from_millis(25),
+            idle_timeout: Duration::from_millis(350),
+            write_timeout: Duration::from_millis(300),
+            ..NetworkTimeouts::default()
+        };
+        let (tx_a, mut rx_a) = unbounded_channel();
+        let (_cmd_tx_a, cmd_rx_a) = unbounded_channel();
+        let task_a = tokio::spawn(run_chat_task(
+            Lang::English,
+            "liveness-a".into(),
+            id_a.clone(),
+            ChatTaskKind::Saved {
+                saved: saved_a,
+                net: Net::Local,
+            },
+            cmd_rx_a,
+            tx_a,
+            timeouts,
+        ));
+
+        // First client completes Noise, then deliberately goes completely
+        // silent: never reads host Pings and never sends Pong or anything else.
+        wait_saved_listener_bound(&mut rx_a).await;
+        let mut first = dial_connection(
+            &DirectMode::SavedDial {
+                host: "127.0.0.1".into(),
+                port,
+                expected_remote: id_a.public_bytes(),
+                prologue,
+            },
+            &Net::Local,
+            &id_b,
+            Some(id_a.public_bytes()),
+            &NetworkTimeouts::default(),
+        )
+        .await
+        .expect("first dial must complete Noise");
+
+        wait_chat_update(&mut rx_a, |u| {
+            matches!(
+                u,
+                ChatUpdate::Phase {
+                    phase: ChatPhase::Online,
+                    ..
+                }
+            )
+        })
+        .await;
+
+        // Expect an exact liveness-timeout Offline transition (never Closed,
+        // never KeyMismatch) within a bounded window.
+        let expected_reason = Lang::English.tr(Key::ErrLivenessTimeout).to_string();
+        let expected_status = Lang::English.connection_lost_status(&expected_reason);
+        let transition = timeout(Duration::from_secs(3), async {
+            loop {
+                match rx_a.recv().await {
+                    Some(InternalEvent::ChatUpdate { update, .. }) => match &update {
+                        ChatUpdate::Phase {
+                            phase: ChatPhase::Closed,
+                            ..
+                        } => panic!("liveness timeout must never emit Closed"),
+                        ChatUpdate::KeyMismatch => {
+                            panic!("liveness timeout must never emit KeyMismatch")
+                        }
+                        ChatUpdate::Phase {
+                            phase: ChatPhase::Offline,
+                            status_text,
+                        } => {
+                            assert_eq!(status_text, &expected_status);
+                            break;
+                        }
+                        _ => {}
+                    },
+                    Some(_) => {}
+                    None => panic!("event channel closed before liveness Offline"),
+                }
+            }
+        })
+        .await;
+        transition.expect("silent peer did not trigger liveness Offline within 3s");
+        wait_tcp_drained_and_closed(&mut first.stream, "first silent peer").await;
+        drop(first);
+
+        // Host keeps listening and accepts a fresh client after the idle drop.
+        let mut second = dial_connection(
+            &DirectMode::SavedDial {
+                host: "127.0.0.1".into(),
+                port,
+                expected_remote: id_a.public_bytes(),
+                prologue,
+            },
+            &Net::Local,
+            &id_b,
+            Some(id_a.public_bytes()),
+            &NetworkTimeouts::default(),
+        )
+        .await
+        .expect("second dial must reconnect after liveness timeout");
+
+        wait_chat_update(&mut rx_a, |u| {
+            matches!(
+                u,
+                ChatUpdate::Phase {
+                    phase: ChatPhase::Online,
+                    ..
+                }
+            )
+        })
+        .await;
+
+        // Explicit Ping -> Pong roundtrip works on the new session too.
+        let ping_bytes = serde_json::to_vec(&ChatMessage::Ping).unwrap();
+        let ping_sealed = second.channel.seal(&ping_bytes).unwrap();
+        write_frame(&mut second.stream, &ping_sealed).await.unwrap();
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let raw = read_frame(&mut second.stream, DIRECT_FRAME_MAX)
+                    .await
+                    .unwrap();
+                if let Ok(plain) = second.channel.open(&raw)
+                    && matches!(
+                        serde_json::from_slice::<ChatMessage>(&plain),
+                        Ok(ChatMessage::Pong)
+                    )
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("Pong not received in response to Ping");
+
+        // Encrypted message + ACK flow on the new session.
+        let text = serde_json::to_vec(&ChatMessage::Text {
+            id: "post-liveness".into(),
+            body: "still alive".into(),
+        })
+        .unwrap();
+        let sealed = second.channel.seal(&text).unwrap();
+        write_frame(&mut second.stream, &sealed).await.unwrap();
+        wait_chat_update(&mut rx_a, |u| {
+            matches!(u, ChatUpdate::PeerText { id, body } if id == "post-liveness" && body == "still alive")
+        })
+        .await;
+
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let raw = read_frame(&mut second.stream, DIRECT_FRAME_MAX)
+                    .await
+                    .unwrap();
+                if let Ok(plain) = second.channel.open(&raw)
+                    && let Ok(ChatMessage::Ack { id }) =
+                        serde_json::from_slice::<ChatMessage>(&plain)
+                    && id == "post-liveness"
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("ACK not received on reconnected session");
+
+        task_a.abort();
+    }
+
+    #[tokio::test]
+    async fn periodic_keepalive_prevents_false_idle_timeout_without_chat_text() {
+        let id_a = Identity::generate().unwrap();
+        let id_b = Identity::generate().unwrap();
+        let prologue = [43u8; 32];
+        let mut saved_a = saved_listener_fixture(&id_a, &id_b, prologue);
+        let port = saved_a.local_onion.as_ref().unwrap().advertised_port;
+        let saved_b = SavedChat {
+            id: "saved-liveness-b".into(),
+            title: "B".into(),
+            mode: ChatMode::Code,
+            role: SavedRole::Dialer,
+            identity_private: id_b.private_bytes(),
+            peer_identity: id_a.public_bytes(),
+            peer_host: "127.0.0.1".into(),
+            peer_port: port,
+            prologue,
+            local_onion: None,
+            messages: Vec::new(),
+        };
+        saved_a.id = "saved-liveness-a".into();
+        let timeouts = NetworkTimeouts {
+            ping_interval: Duration::from_millis(25),
+            idle_timeout: Duration::from_millis(200),
+            write_timeout: Duration::from_millis(200),
+            ..NetworkTimeouts::default()
+        };
+        let (tx_a, mut rx_a) = unbounded_channel();
+        let (tx_b, mut rx_b) = unbounded_channel();
+        let (cmd_tx_a, cmd_rx_a) = unbounded_channel();
+        let (cmd_tx_b, cmd_rx_b) = unbounded_channel();
+        let task_a = tokio::spawn(run_chat_task(
+            Lang::English,
+            "keepalive-a".into(),
+            id_a,
+            ChatTaskKind::Saved {
+                saved: saved_a,
+                net: Net::Local,
+            },
+            cmd_rx_a,
+            tx_a,
+            timeouts,
+        ));
+        let task_b = tokio::spawn(run_chat_task(
+            Lang::English,
+            "keepalive-b".into(),
+            id_b,
+            ChatTaskKind::Saved {
+                saved: saved_b,
+                net: Net::Local,
+            },
+            cmd_rx_b,
+            tx_b,
+            timeouts,
+        ));
+
+        // Wait for the FIRST Online on both (dialer emits an initial Offline while
+        // connecting before Online). Drain anything already buffered up to that.
+        wait_chat_update(&mut rx_a, |u| {
+            matches!(
+                u,
+                ChatUpdate::Phase {
+                    phase: ChatPhase::Online,
+                    ..
+                }
+            )
+        })
+        .await;
+        wait_chat_update(&mut rx_b, |u| {
+            matches!(
+                u,
+                ChatUpdate::Phase {
+                    phase: ChatPhase::Online,
+                    ..
+                }
+            )
+        })
+        .await;
+
+        // Observe for 8x idle_timeout (1.6s) with zero user messages: keepalive
+        // traffic must keep both sides Online with no Offline/Closed phase.
+        let window_end = Instant::now() + Duration::from_millis(1600);
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep_until(window_end) => break,
+                ev = rx_a.recv() => {
+                    let ev = ev.expect("rx_a closed during keepalive window");
+                    if let InternalEvent::ChatUpdate { update, .. } = ev {
+                        assert!(
+                            !matches!(
+                                update,
+                                ChatUpdate::Phase {
+                                    phase: ChatPhase::Offline | ChatPhase::Closed,
+                                    ..
+                                }
+                            ),
+                            "false phase drop during quiet keepalive (Offline or Closed)"
+                        );
+                    }
+                }
+                ev = rx_b.recv() => {
+                    let ev = ev.expect("rx_b closed during keepalive window");
+                    if let InternalEvent::ChatUpdate { update, .. } = ev {
+                        assert!(
+                            !matches!(
+                                update,
+                                ChatUpdate::Phase {
+                                    phase: ChatPhase::Offline | ChatPhase::Closed,
+                                    ..
+                                }
+                            ),
+                            "false phase drop during quiet keepalive (Offline or Closed)"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Both directions still exchange encrypted text and ACK.
+        cmd_tx_b
+            .send(ChatTaskCommand::SendText {
+                id: "quiet-1".into(),
+                body: "still connected".into(),
+            })
+            .unwrap();
+        wait_chat_update(
+            &mut rx_a,
+            |u| matches!(u, ChatUpdate::PeerText { id, .. } if id == "quiet-1"),
+        )
+        .await;
+        wait_chat_update(
+            &mut rx_b,
+            |u| matches!(u, ChatUpdate::Acked { id } if id == "quiet-1"),
+        )
+        .await;
+
+        drop(cmd_tx_a);
+        drop(cmd_tx_b);
+        task_a.abort();
+        task_b.abort();
+    }
+
+    #[tokio::test]
+    async fn write_frame_bounded_times_out_on_stalled_stream() {
+        // Duplex capacity 16 bytes, receiver held alive and never read: a
+        // 300-byte frame write blocks after partial buffer fill.
+        let (mut writer, reader) = tokio::io::duplex(16);
+        let payload = vec![0xABu8; 300];
+        let started = Instant::now();
+        let err = write_frame_bounded(&mut writer, &payload, Duration::from_millis(100))
+            .await
+            .expect_err("write into unread full stream must time out");
+        assert!(started.elapsed() >= Duration::from_millis(80));
+        assert!(
+            format!("{err:#}").contains("write timeout"),
+            "unexpected error: {err:#}"
+        );
+
+        // Cancellation of an in-flight bounded write future is immediate.
+        let cancel_start = Instant::now();
+        let pending = write_frame_bounded(&mut writer, &payload, Duration::from_secs(30));
+        tokio::pin!(pending);
+        assert!(
+            timeout(Duration::from_millis(150), &mut pending)
+                .await
+                .is_err()
+        );
+        assert!(cancel_start.elapsed() < Duration::from_secs(1));
+
+        drop(reader);
+    }
+
+    #[tokio::test]
+    async fn stalled_online_connection_does_not_delay_task_abort_or_cmd_close() {
+        let id_a = Identity::generate().unwrap();
+        let id_b = Identity::generate().unwrap();
+        let prologue = [44u8; 32];
+        let saved_a = saved_listener_fixture(&id_a, &id_b, prologue);
+        let port = saved_a.local_onion.as_ref().unwrap().advertised_port;
+        let timeouts = NetworkTimeouts {
+            ping_interval: Duration::from_secs(60),
+            idle_timeout: Duration::from_secs(30),
+            write_timeout: Duration::from_millis(150),
+            ..NetworkTimeouts::default()
+        };
+        let (tx_a, mut rx_a) = unbounded_channel();
+        let (cmd_tx_a, cmd_rx_a) = unbounded_channel();
+        let task_a = tokio::spawn(run_chat_task(
+            Lang::English,
+            "stalled-shutdown-a".into(),
+            id_a.clone(),
+            ChatTaskKind::Saved {
+                saved: saved_a,
+                net: Net::Local,
+            },
+            cmd_rx_a,
+            tx_a,
+            timeouts,
+        ));
+
+        // Connect and hold peer open without reading anything afterwards.
+        wait_saved_listener_bound(&mut rx_a).await;
+        let _peer = dial_connection(
+            &DirectMode::SavedDial {
+                host: "127.0.0.1".into(),
+                port,
+                expected_remote: id_a.public_bytes(),
+                prologue,
+            },
+            &Net::Local,
+            &id_b,
+            Some(id_a.public_bytes()),
+            &NetworkTimeouts::default(),
+        )
+        .await
+        .unwrap();
+        wait_chat_update(&mut rx_a, |u| {
+            matches!(
+                u,
+                ChatUpdate::Phase {
+                    phase: ChatPhase::Online,
+                    ..
+                }
+            )
+        })
+        .await;
+
+        // Close cmd_rx (graceful task stop signal) — must finish promptly and
+        // never emit a fatal Closed phase.
+        drop(cmd_tx_a);
+        timeout(Duration::from_secs(2), task_a)
+            .await
+            .expect("task hung on graceful stop while peer was silent")
+            .expect("task join error");
+        while let Ok(ev) = rx_a.try_recv() {
+            if let InternalEvent::ChatUpdate { update, .. } = ev {
+                assert!(
+                    !matches!(
+                        update,
+                        ChatUpdate::Phase {
+                            phase: ChatPhase::Closed,
+                            ..
+                        }
+                    ),
+                    "graceful cmd_rx close must not emit Closed"
+                );
+            }
+        }
+
+        // Fresh run aborted mid-connection via task_abort-style abort must also
+        // terminate immediately and close peer socket.
+        let saved_a2 = saved_listener_fixture(&id_a, &id_b, prologue);
+        let port2 = saved_a2.local_onion.as_ref().unwrap().advertised_port;
+        let (tx2, mut rx2) = unbounded_channel();
+        let (_cmd_tx2, cmd_rx2) = unbounded_channel();
+        let task2 = tokio::spawn(run_chat_task(
+            Lang::English,
+            "stalled-abort-a".into(),
+            id_a.clone(),
+            ChatTaskKind::Saved {
+                saved: saved_a2,
+                net: Net::Local,
+            },
+            cmd_rx2,
+            tx2,
+            timeouts,
+        ));
+        wait_saved_listener_bound(&mut rx2).await;
+        let mut peer2 = dial_connection(
+            &DirectMode::SavedDial {
+                host: "127.0.0.1".into(),
+                port: port2,
+                expected_remote: id_a.public_bytes(),
+                prologue,
+            },
+            &Net::Local,
+            &id_b,
+            Some(id_a.public_bytes()),
+            &NetworkTimeouts::default(),
+        )
+        .await
+        .unwrap();
+        wait_chat_update(&mut rx2, |u| {
+            matches!(
+                u,
+                ChatUpdate::Phase {
+                    phase: ChatPhase::Online,
+                    ..
+                }
+            )
+        })
+        .await;
+        task2.abort();
+        let join_err = timeout(Duration::from_secs(1), task2)
+            .await
+            .expect("aborted task did not finish within 1s")
+            .expect_err("aborted task must resolve as cancelled");
+        assert!(join_err.is_cancelled());
+        wait_tcp_drained_and_closed(&mut peer2.stream, "aborted chat peer").await;
     }
 }
