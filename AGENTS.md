@@ -189,6 +189,15 @@ instead of reading them whole. For large files, `rg` for the symbol first.
   pending dial future. `UiCommand::CancelPairing` (Esc on waiting code/invite panels when not
   `Closed`) aborts the task and sets `Closed` + `StatusPairingCancelled` without key mismatch.
   All of these live in `NetworkTimeouts` (`backend.rs`, `Default` in prod, custom in tests).
+- **Liveness / keepalive / write timeout:** on `Online` sessions send `Ping` every 15s
+  (`ping_interval`); reply `Pong` to incoming `Ping`. Any successful `channel.open` on an
+  inbound frame resets the 45s `liveness_sleep` (`idle_timeout` = 3× ping interval; Pongs
+  are NOT matched per-Ping). Idle expiry or any write failure/timeout closes connection
+  and goes through normal `Offline` + reconnect (never `Closed` or `KeyMismatch`). Every
+  network `write_frame` (flush, Text, Ack, Ping, Pong) must go through `write_frame_bounded`
+  (15s `write_timeout`); never reuse a stream after a partial/timed-out write. Socket reader
+  tasks must be wrapped in `ReaderTaskGuard` (Drop aborts reader) so aborting a chat task
+  never leaves a detached reader holding `read_half` open.
 - Invite: dialer sends `AUTH <token>\n`, listener replies `OK\n`; listener pins first
   key that completes handshake; token is reused for reconnects while the chat is open.
   On the first invite handshake both sides show `format_sas(handshake_hash)` in the
@@ -311,11 +320,12 @@ instead of reading them whole. For large files, `rg` for the symbol first.
 - No offline store-and-forward, files, groups, multi-device, PQ, Tor client auth,
   bridges UI, or `conjure-client`.
 - Real Tor E2E is opt-in (ignored tests + manual/nightly workflow), not part of the
-  default PR CI; `gt-app` has 55 tests: 53 default tests plus 2 ignored real-Tor
+  default PR CI; `gt-app` has 59 tests: 57 default tests plus 2 ignored real-Tor
   E2E tests (parsing/storage/reset, bridge flag/file resolution, pairing/AUTH/Noise
   deadlines with stalled relay/blackhole and real loopback relay, non-blocking
   bounded handshake candidates, loser-socket closure and CancelPairing without
-  key mismatch, local outbox/reconnect, invite safety-code gating and rejection,
+  key mismatch, liveness idle timeout -> Offline + reconnect, keepalive no-false-
+  timeout window, write timeout and prompt task stop/abort, local outbox/reconnect, invite safety-code gating and rejection,
   OpenTUI `TestApp`
   render and 80x24 layout tests, Ctrl+K rekey validation/masking/busy/failure/
   ephemeral flows, clipboard copy helpers including a headless write,
@@ -340,9 +350,9 @@ instead of reading them whole. For large files, `rg` for the symbol first.
   remain unimplemented.
 - Post-MVP order (see `docs/ROADMAP.md` for goals/gates; umbrella issue #24;
   PR slices tracked in #17 PR-A, #18 PR-B, #19 PR-C, #20 PR-D, #21 PR-E, #22 PR-F
-  VaultWriter, #23 PR-G modular split). PR-A (#17 deadlines/non-blocking bounded
-  candidates/pairing cancel) is implemented; PR-B–PR-G and Stages B–C are still
-  planned, NOT implemented:
+  VaultWriter, #23 PR-G modular split). PR-A (#17 deadlines/candidates/cancel)
+  and PR-B (#18 keepalive/liveness/write timeouts) are implemented (PR-B stacked
+  on PR-A branch); PR-C–PR-G and Stages B–C are still planned, NOT implemented:
   Stage A (`0.1.0-pre.3`: remaining heartbeat/idle/write liveness (PR-B),
   bounded queues with
   backpressure without dropping Noise frames, inbound `ChatMessage` validation
@@ -357,8 +367,7 @@ instead of reading them whole. For large files, `rg` for the symbol first.
   Stage C (protocol v2 draft: #15 invite token rotation/lifetime → #11 Double
   Ratchet via reviewed crate + ADR → multiple relays for rendezvous; #5 offline
   mailbox only AFTER a proven ratchet). Defer #16 `TorBackend` until Arti is
-  actually scheduled. Current tree still lacks heartbeat/idle/write liveness on
-  Online channels (PR-B), and still has `unbounded_channel`s, unbounded
+  actually scheduled. Current tree still has `unbounded_channel`s, unbounded
   `seen_messages`/outbox/history, full chat snapshots per update, sender-only
   4000-char cap (no inbound check), loose `PeerHello` host check (no v3 `.onion`
   or non-zero port check), synchronous `vault.save` on the event loop, and no

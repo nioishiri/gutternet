@@ -763,6 +763,10 @@ catalog! {
         "connection closed by the peer",
     ),
     ErrConnectionLost => ("соединение потеряно", "connection lost"),
+    ErrLivenessTimeout => (
+        "таймаут активности соединения",
+        "connection liveness timeout",
+    ),
     ErrAckSendFailed => (
         "не удалось отправить подтверждение",
         "failed to send acknowledgement",
