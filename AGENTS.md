@@ -321,6 +321,28 @@ instead of reading them whole. For large files, `rg` for the symbol first.
   #16 `TorBackend` trait track the post-MVP roadmap additions. Signed/reproducible
   builds/attestations, general config file, bridges UI, and non-linux-x64 releases
   remain unimplemented.
+- Post-MVP order (planned, NOT implemented — see `docs/ROADMAP.md` for goals/gates;
+  umbrella issue #24; PR slices tracked in #17 PR-A, #18 PR-B, #19 PR-C, #20 PR-D,
+  #21 PR-E, #22 PR-F VaultWriter, #23 PR-G modular split):
+  Stage A (`0.1.0-pre.3`: network/pairing/AUTH deadlines, non-blocking bounded
+  handshake candidates, heartbeat/idle/write liveness, bounded queues with
+  backpressure without dropping Noise frames, inbound `ChatMessage` validation
+  and strict Tor `PeerHello` `.onion`/port checks, bounded dedup/outbox/history +
+  delta/coalesced UI events, relay global limits/idle timeout, Tor control
+  timeouts and joined shutdown, clean-machine `v0.1.0-pre.2` check #4 and CI
+  permissions/SHA-pinning) → Stage B (`0.1.0-pre.4`: serialized off-event-loop
+  `VaultWriter` with revision/coalescing, retry and honest persistence/pending-
+  deletion status, history cap + basic #13, #12 format versioning/migrations
+  BEFORE Double Ratchet, #10 assurance/MSRV/cargo-audit, signed artifacts or
+  attestations, behavior-preserving `backend/` and later `ui/` modular split) →
+  Stage C (protocol v2 draft: #15 invite token rotation/lifetime → #11 Double
+  Ratchet via reviewed crate + ADR → multiple relays for rendezvous; #5 offline
+  mailbox only AFTER a proven ratchet). Defer #16 `TorBackend` until Arti is
+  actually scheduled. Current tree still has inline `accept_connection` in the
+  chat loop, `unbounded_channel`s, unbounded `seen_messages`/outbox/history, full
+  chat snapshots per update, sender-only 4000-char cap, loose `PeerHello` host
+  check (no v3 `.onion` or non-zero port check), synchronous `vault.save` on the
+  event loop, and no Tor control command timeout — do not assume otherwise.
 
 ## Change checklist
 

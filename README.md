@@ -117,7 +117,7 @@ docs/
   PROTOCOL.md       working draft of protocol v1
   THREAT_MODEL.md   adversaries, properties, limits, disclosure
   ARCHITECTURE.md   components, flows, trust boundaries, packaging, testing
-  ROADMAP.md        MVP, Next, Later
+  ROADMAP.md        MVP scope, planned stabilization stages A–C, Later
   DEPLOYMENT.md     draft relay deployment guide
   releases/         release notes for tagged pre-releases
   adr/              architecture decision records (0001-0004)
@@ -207,7 +207,7 @@ cargo test -p gt-app real_tor -- --ignored --test-threads=1
 - [`docs/PROTOCOL.md`](docs/PROTOCOL.md) — protocol v1 working draft.
 - [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) — what is and is not defended, metadata, limits.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — crates, data flows, trust boundaries, packaging plans.
-- [`docs/ROADMAP.md`](docs/ROADMAP.md) — current MVP scope and later work.
+- [`docs/ROADMAP.md`](docs/ROADMAP.md) — current MVP scope, planned stabilization stages A–C and later work.
 - [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) — running a public rendezvous relay.
 - [`docs/releases/`](docs/releases/) — release notes for tagged pre-releases.
 - [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) — bundled OpenTUI and Tor notices.

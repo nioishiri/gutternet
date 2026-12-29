@@ -119,7 +119,7 @@ docs/
   PROTOCOL.md       черновик протокола v1
   THREAT_MODEL.md   противники, свойства, ограничения, раскрытие уязвимостей
   ARCHITECTURE.md   компоненты, потоки данных, границы доверия, тесты, упаковка
-  ROADMAP.md        MVP, Next, Later
+  ROADMAP.md        рамки MVP, планируемые этапы стабилизации A–C, Later
   DEPLOYMENT.md     черновик развёртывания релея
   releases/         заметки о релизах для помеченных предрелизов
   adr/              архитектурные решения (0001-0004)
@@ -209,7 +209,7 @@ cargo test -p gt-app real_tor -- --ignored --test-threads=1
 - [`docs/PROTOCOL.md`](docs/PROTOCOL.md) — рабочий черновик протокола v1.
 - [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) — что защищается и что нет, метаданные, ограничения.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — крейты, потоки данных, границы доверия, тесты, упаковка.
-- [`docs/ROADMAP.md`](docs/ROADMAP.md) — рамки текущего MVP и дальнейшая работа.
+- [`docs/ROADMAP.md`](docs/ROADMAP.md) — рамки текущего MVP, планируемые этапы стабилизации A–C и дальнейшая работа.
 - [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) — как поднять публичный rendezvous-релей.
 - [`docs/releases/`](docs/releases/) — заметки о помеченных предрелизах.
 - [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) — уведомления встроенных OpenTUI и Tor.

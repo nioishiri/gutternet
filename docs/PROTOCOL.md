@@ -62,6 +62,8 @@ It is encrypted with XChaCha20-Poly1305 using the role-direction key, random 24-
 
 Exchange order: A seals and sends its hello; B opens it, seals and sends its hello; A opens it. Any failure aborts the pairing.
 
+Validation note: `PeerHello` currently validates `protocol_version`, a 32-byte `identity_pub` and a non-empty host string without whitespace/control characters (≤255 bytes). It does not yet enforce the 56-character v3 `.onion` form or reject `onion_port == 0`; strict v3 `.onion` + non-zero port validation in Tor code-word mode (with loopback allowed only for `--local`) is planned in `ROADMAP.md` Stage A and will not change the JSON layout above.
+
 ### SAS
 
 `SAS = format_sas(HMAC-SHA256(sas_key, b"gutternet-sas-v1" || identity_pub_A || identity_pub_B))`.
@@ -90,7 +92,8 @@ After rendezvous (or invite import), both peers run an onion service for the cha
   - `{"type":"text","id":"<uuid/random hex>","body":"..."}`
   - `{"type":"ack","id":"<same id>"}`
   - `{"type":"ping"}` / `{"type":"pong"}`
-- The app caps text message `body` at 4000 characters; there is no fragmentation layer in v1.
+- The app caps outgoing text message `body` at 4000 characters today (sender-side check only); shared incoming/outgoing validation of `id` (non-empty, ≤64 UTF-8 bytes) and `body` (non-empty, ≤4000 chars), closing the connection on invalid application messages, is planned in `ROADMAP.md` Stage A. There is no fragmentation layer in v1.
+- `Ping`/`Pong` are currently reactive only: receiving `Ping` replies `Pong` and receiving `Pong` is a no-op. No periodic `Ping` sender, idle/read/write liveness timeout or bounded handshake-candidate parallelism exists yet; they are planned in `ROADMAP.md` Stage A. Until bounded queues and memory limits land (Stage A), deduplication by `id` and the outbox/history are in-memory and unbounded; once bounded, deduplication is guaranteed only within the retained window (to be specified with Stage A tests).
 - Each message is acknowledged by `ack`. The app keeps an outbox until ack arrives.
 - No chat traffic goes through the relay. There is no relay fallback in v1.
 
