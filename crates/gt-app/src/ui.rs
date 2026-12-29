@@ -1183,6 +1183,7 @@ fn install_ui(
                 }
             } else if key.matches("escape") {
                 let mut changed = false;
+                let mut cancel_chat: Option<String> = None;
                 {
                     let mut s = state.borrow_mut();
                     if matches!(s.panel, Panel::Sas | Panel::SafetyCode) {
@@ -1192,11 +1193,22 @@ fn install_ui(
                         s.panel = Panel::Welcome;
                         changed = true;
                     } else if s.active_chat.is_some() {
+                        if matches!(s.panel, Panel::CodeStatus | Panel::Invite)
+                            && let Some(active_id) = s.active_chat.as_ref()
+                            && s.chats
+                                .iter()
+                                .any(|c| &c.id == active_id && c.phase != ChatPhase::Closed)
+                        {
+                            cancel_chat = Some(active_id.clone());
+                        }
                         s.active_chat = None;
                         s.confirm_reset_chat = None;
                         s.panel = Panel::Welcome;
                         changed = true;
                     }
+                }
+                if let Some(chat_id) = cancel_chat {
+                    let _ = cmd_tx.send(UiCommand::CancelPairing { chat_id });
                 }
                 if changed {
                     refresh_ui(&app, &widgets, &state);
@@ -2006,10 +2018,13 @@ fn refresh_ui(app: &App, w: &Widgets, state: &Rc<RefCell<UiState>>) {
                     _ if chat.code.is_some() => lang.tr(Key::CodeHintShare),
                     _ => lang.tr(Key::CodeHintWaiting),
                 };
-                let hint = match copy_target(desired_panel, active.as_ref()) {
+                let mut hint = match copy_target(desired_panel, active.as_ref()) {
                     Some(_) => format!("{base_hint} • {}", lang.tr(Key::CopyShortcutHint)),
                     None => base_hint.to_string(),
                 };
+                if !closed {
+                    hint = format!("{hint} • {}", lang.tr(Key::EscCancelHint));
+                }
                 w.code_hint.set_text(hint);
                 w.code_status
                     .set_text(format!("{}: {}", chat.phase.label(lang), chat.status_text));
@@ -3125,6 +3140,130 @@ mod tests {
 
     fn has_chat(state: &UiState, predicate: impl Fn(&ChatView) -> bool) -> bool {
         state.chats.iter().any(predicate)
+    }
+
+    struct StalledRelay {
+        port: u16,
+        open_conns: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl StalledRelay {
+        fn start() -> Self {
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            listener.set_nonblocking(true).unwrap();
+            let open_conns = std::sync::Arc::new(AtomicUsize::new(0));
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let conns_count = std::sync::Arc::clone(&open_conns);
+            let stop_flag = std::sync::Arc::clone(&stop);
+            let thread = std::thread::spawn(move || {
+                let mut held: Vec<std::net::TcpStream> = Vec::new();
+                while !stop_flag.load(Ordering::Relaxed) {
+                    while let Ok((s, _)) = listener.accept() {
+                        let _ = s.set_nonblocking(true);
+                        held.push(s);
+                    }
+                    held.retain_mut(|s| {
+                        let mut buf = [0u8; 64];
+                        match std::io::Read::read(s, &mut buf) {
+                            Ok(0) => false,
+                            Ok(_) => true,
+                            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => true,
+                            Err(_) => false,
+                        }
+                    });
+                    conns_count.store(held.len(), Ordering::Relaxed);
+                    std::thread::park_timeout(Duration::from_millis(10));
+                }
+            });
+            Self {
+                port,
+                open_conns,
+                stop,
+                thread: Some(thread),
+            }
+        }
+
+        fn open_connections(&self) -> usize {
+            self.open_conns.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    impl Drop for StalledRelay {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(thread) = self.thread.take() {
+                thread.thread().unpark();
+                let _ = thread.join();
+            }
+        }
+    }
+
+    #[test]
+    fn escape_cancels_pending_code_pairing_and_closes_relay_socket() {
+        let relay = StalledRelay::start();
+        let dir = TempDataDir::new("cancel-pairing");
+        let config = local_config(
+            &dir,
+            Some(format!("127.0.0.1:{}", relay.port)),
+            true,
+            false,
+            Lang::English,
+        );
+        let a = FullApp::start(config, VaultView::Unlocked { persistent: false });
+
+        a.app.press("enter");
+        assert!(
+            a.wait_for(Duration::from_secs(3), |s| {
+                s.panel == Panel::CodeStatus && has_chat(s, |c| c.phase == ChatPhase::WaitingPeer)
+            }),
+            "pairing did not reach code status panel"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while relay.open_connections() == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            relay.open_connections() > 0,
+            "client never reached stalled relay"
+        );
+
+        a.app.press("escape");
+        assert!(
+            a.wait_for(Duration::from_secs(3), |s| {
+                s.panel == Panel::Welcome
+                    && has_chat(s, |c| {
+                        c.phase == ChatPhase::Closed
+                            && !c.key_mismatch
+                            && c.status_text == "Pairing cancelled"
+                    })
+            }),
+            "escape did not close cancelled pairing cleanly ({})",
+            a.safe_summary()
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while relay.open_connections() != 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            relay.open_connections(),
+            0,
+            "cancelled pairing task must close its relay socket"
+        );
+
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            a.wait_for(Duration::from_millis(200), |s| {
+                s.panel == Panel::Welcome
+                    && has_chat(s, |c| c.phase == ChatPhase::Closed && !c.key_mismatch)
+            }),
+            "cancelled pairing was reopened by an orphan task"
+        );
     }
 
     #[test]

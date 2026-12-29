@@ -176,8 +176,19 @@ instead of reading them whole. For large files, `rg` for the symbol first.
   Invite prologue: `invite_prologue(token) = SHA256("gutternet-invite-v1" || SHA256(token))`.
 - Noise: `Noise_XX_25519_ChaChaPoly_BLAKE2s`; `dial_noise` = initiator (role B),
   `accept_noise` = responder (role A); verify pinned remote static key.
-- **Roles:** in code mode A only accepts, B only dials A (first dial ~0.3s, then ~5s retry,
-  25s handshake timeout). Do not add simultaneous A→B dialing without updating protocol/tests.
+- **Roles:** in code mode A only accepts, B only dials A (first dial ~0.3s, then ~5s retry;
+  dial connect timeout 25s, shared Noise handshake budget 25s). Do not add simultaneous
+  A→B dialing without updating protocol/tests.
+- **Deadlines / handshake candidates / pairing cancel:** `run_code` network rendezvous
+  (relay connect 25s inner cap, `client_join`, PAKE, hello) shares one 180s `pairing_timeout`;
+  on expiry it emits `Closed` with `StatusPairingTimeout`, never `KeyMismatch`. `run_direct`
+  runs inbound handshakes in a `JoinSet` off the chat loop (`max_handshake_candidates` = 8,
+  `accept()` polling paused at capacity so excess stays in kernel backlog), one shared
+  25s `handshake_timeout` for `server_auth` + `accept_noise` (and dial `client_auth` +
+  `dial_noise`), aborts and drains losers before pin/Online, and never blocks `cmd_rx` on a
+  pending dial future. `UiCommand::CancelPairing` (Esc on waiting code/invite panels when not
+  `Closed`) aborts the task and sets `Closed` + `StatusPairingCancelled` without key mismatch.
+  All of these live in `NetworkTimeouts` (`backend.rs`, `Default` in prod, custom in tests).
 - Invite: dialer sends `AUTH <token>\n`, listener replies `OK\n`; listener pins first
   key that completes handshake; token is reused for reconnects while the chat is open.
   On the first invite handshake both sides show `format_sas(handshake_hash)` in the
@@ -212,7 +223,9 @@ instead of reading them whole. For large files, `rg` for the symbol first.
   technical English. Russian is the default; English via `--lang en` / `GUTTERNET_LANG=en`.
   Keep both catalogs in sync; English output must contain no Cyrillic (covered by tests).
   Ctrl+C on code/invite/SAS/safety-code panels copies the displayed secret via
-  `App::copy_to_clipboard`; Ctrl+Q always quits. Never show vault passphrases in plain text.
+  `App::copy_to_clipboard`; Esc on a waiting code/invite panel sends `CancelPairing`
+  (never on SAS/safety-code panels — they require explicit Select choice);
+  Ctrl+Q always quits. Never show vault passphrases in plain text.
 - Relay: only pairs by 6-digit slot and forwards opaque frames; no payload parsing,
   no logs of slot/payload, no persistence, messages never go through relay, no relay fallback.
 - `gt-app` is a binary crate with private modules; shared protocol types live in `gt-core`.
@@ -249,7 +262,8 @@ instead of reading them whole. For large files, `rg` for the symbol first.
 - UI is localized: Russian (default) and English (`--lang` / `GUTTERNET_LANG`).
   The vault setup/rekey panels are laid out to fit 80x24; Ctrl+C copies the shown
   pairing code, invite URI, SAS or invite safety code, Ctrl+K opens vault passphrase
-  change, and Ctrl+Q quits. The invite safety code requires explicit confirmation on
+  change, Esc on a waiting code/invite panel cancels pairing, and Ctrl+Q quits.
+  The invite safety code requires explicit confirmation on
   the first connection (see the invite invariant); token rotation and listener timeout
   after the first connection remain open.
 - Bridges work via CLI/config (`--snowflake`, `--bridge`, `--bridges-file`,
@@ -297,9 +311,12 @@ instead of reading them whole. For large files, `rg` for the symbol first.
 - No offline store-and-forward, files, groups, multi-device, PQ, Tor client auth,
   bridges UI, or `conjure-client`.
 - Real Tor E2E is opt-in (ignored tests + manual/nightly workflow), not part of the
-  default PR CI; `gt-app` has 48 tests: 46 default tests plus 2 ignored real-Tor
-  E2E tests (parsing/storage/reset, bridge flag/file resolution, local
-  outbox/reconnect, invite safety-code gating and rejection, OpenTUI `TestApp`
+  default PR CI; `gt-app` has 55 tests: 53 default tests plus 2 ignored real-Tor
+  E2E tests (parsing/storage/reset, bridge flag/file resolution, pairing/AUTH/Noise
+  deadlines with stalled relay/blackhole and real loopback relay, non-blocking
+  bounded handshake candidates, loser-socket closure and CancelPairing without
+  key mismatch, local outbox/reconnect, invite safety-code gating and rejection,
+  OpenTUI `TestApp`
   render and 80x24 layout tests, Ctrl+K rekey validation/masking/busy/failure/
   ephemeral flows, clipboard copy helpers including a headless write,
   English-render no-Cyrillic checks, full local UI+backend code-word and invite
@@ -321,11 +338,13 @@ instead of reading them whole. For large files, `rg` for the symbol first.
   #16 `TorBackend` trait track the post-MVP roadmap additions. Signed/reproducible
   builds/attestations, general config file, bridges UI, and non-linux-x64 releases
   remain unimplemented.
-- Post-MVP order (planned, NOT implemented — see `docs/ROADMAP.md` for goals/gates;
-  umbrella issue #24; PR slices tracked in #17 PR-A, #18 PR-B, #19 PR-C, #20 PR-D,
-  #21 PR-E, #22 PR-F VaultWriter, #23 PR-G modular split):
-  Stage A (`0.1.0-pre.3`: network/pairing/AUTH deadlines, non-blocking bounded
-  handshake candidates, heartbeat/idle/write liveness, bounded queues with
+- Post-MVP order (see `docs/ROADMAP.md` for goals/gates; umbrella issue #24;
+  PR slices tracked in #17 PR-A, #18 PR-B, #19 PR-C, #20 PR-D, #21 PR-E, #22 PR-F
+  VaultWriter, #23 PR-G modular split). PR-A (#17 deadlines/non-blocking bounded
+  candidates/pairing cancel) is implemented; PR-B–PR-G and Stages B–C are still
+  planned, NOT implemented:
+  Stage A (`0.1.0-pre.3`: remaining heartbeat/idle/write liveness (PR-B),
+  bounded queues with
   backpressure without dropping Noise frames, inbound `ChatMessage` validation
   and strict Tor `PeerHello` `.onion`/port checks, bounded dedup/outbox/history +
   delta/coalesced UI events, relay global limits/idle timeout, Tor control
@@ -338,11 +357,13 @@ instead of reading them whole. For large files, `rg` for the symbol first.
   Stage C (protocol v2 draft: #15 invite token rotation/lifetime → #11 Double
   Ratchet via reviewed crate + ADR → multiple relays for rendezvous; #5 offline
   mailbox only AFTER a proven ratchet). Defer #16 `TorBackend` until Arti is
-  actually scheduled. Current tree still has inline `accept_connection` in the
-  chat loop, `unbounded_channel`s, unbounded `seen_messages`/outbox/history, full
-  chat snapshots per update, sender-only 4000-char cap, loose `PeerHello` host
-  check (no v3 `.onion` or non-zero port check), synchronous `vault.save` on the
-  event loop, and no Tor control command timeout — do not assume otherwise.
+  actually scheduled. Current tree still lacks heartbeat/idle/write liveness on
+  Online channels (PR-B), and still has `unbounded_channel`s, unbounded
+  `seen_messages`/outbox/history, full chat snapshots per update, sender-only
+  4000-char cap (no inbound check), loose `PeerHello` host check (no v3 `.onion`
+  or non-zero port check), synchronous `vault.save` on the event loop, and no
+  Tor control command timeout or relay global connection limit — do not assume
+  otherwise.
 
 ## Change checklist
 

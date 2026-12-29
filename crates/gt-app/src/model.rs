@@ -49,6 +49,8 @@ pub enum UiCommand {
     ConfirmSas { chat_id: String, accept: bool },
     /// Answer the invite safety-code prompt after the first invite handshake.
     ConfirmSafetyCode { chat_id: String, accept: bool },
+    /// Cancel an unfinished pairing or initial connection attempt cleanly.
+    CancelPairing { chat_id: String },
     /// Queue a text message for a chat.
     SendText { chat_id: String, body: String },
     /// Forget a saved contact whose pinned key changed and its history, so the
