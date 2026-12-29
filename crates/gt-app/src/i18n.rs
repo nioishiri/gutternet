@@ -547,9 +547,10 @@ catalog! {
         "This chat is no longer active. Press Ctrl+N to create a new one.",
     ),
     CodeHintWaiting => ("Ожидание подключения.", "Waiting for a connection."),
+    EscCancelHint => ("Esc — отменить", "Esc — cancel"),
     InviteHint => (
-        "Передайте приглашение собеседнику. Пока этот чат открыт, приложение принимает одно прямое подключение по нему. • Ctrl+C — копировать",
-        "Share the invite with your peer. While this chat is open, the app accepts one direct connection through it. • Ctrl+C — copy",
+        "Передайте приглашение собеседнику. • Ctrl+C — копировать • Esc — отменить",
+        "Share this invite with your peer. • Ctrl+C — copy • Esc — cancel",
     ),
 
     // SAS panel.
@@ -710,6 +711,10 @@ catalog! {
         "Establishing direct P2P connection…",
     ),
     StatusPairingCancelled => ("Знакомство отменено", "Pairing cancelled"),
+    StatusPairingTimeout => (
+        "Время ожидания знакомства истекло",
+        "Pairing timed out",
+    ),
     StatusInviteRejected => ("Приглашение отклонено", "Invite rejected"),
     StatusPeerFoundPake => ("Собеседник найден, идёт PAKE…", "Peer found, running PAKE…"),
     StatusKeyMismatch => (

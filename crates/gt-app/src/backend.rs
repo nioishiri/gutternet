@@ -3,7 +3,9 @@
 //! [`UiCommand`]s and renders [`BackendEvent`] snapshots.
 
 use std::collections::{HashSet, VecDeque};
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,8 +15,8 @@ use rand::RngCore;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::task::{AbortHandle, JoinHandle};
-use tokio::time::timeout;
+use tokio::task::{AbortHandle, JoinHandle, JoinSet};
+use tokio::time::{Instant, Sleep, timeout, timeout_at};
 
 use gt_core::{
     ChatMessage, CoreError, DIRECT_FRAME_MAX, Identity, Invite, PairingCode, PeerHello, Role,
@@ -30,7 +32,7 @@ use crate::model::{
     BackendEvent, ChatMode, ChatPhase, ChatView, DeliveryStatus, MessageView, NoticeLevel,
     Passphrase, RekeyEvent, TorView, UiCommand, VaultView,
 };
-use crate::net::{BoxStream, Net, RelayTarget};
+use crate::net::{BoxStream, Net, PublishedOnion, RelayTarget};
 use crate::storage::{AppState, ContactInfo, SavedChat, SavedOnion, SavedRole, VAULT_FILE_NAME};
 
 const DIRECT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(25);
@@ -67,7 +69,38 @@ fn direct_retry_interval() -> Duration {
 /// has time to start accepting. Retries after it use the configured direct
 /// retry interval.
 const DIRECT_INITIAL_DIAL_DELAY: Duration = Duration::from_millis(300);
+const MAX_HANDSHAKE_CANDIDATES: usize = 8;
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(200);
 const MAX_MESSAGE_CHARS: usize = 4000;
+
+/// Deadlines and handshake concurrency limits for rendezvous and direct chat tasks.
+/// Production uses `Default`; tests override individual values for determinism.
+#[derive(Clone, Copy, Debug)]
+struct NetworkTimeouts {
+    /// One shared budget for code pairing rendezvous (bind/publish, relay connect,
+    /// `client_join`, SPAKE2 exchange, sealed-hello exchange).
+    pairing_timeout: Duration,
+    /// Per-connection timeout for opening a TCP stream via relay or direct dial.
+    connect_timeout: Duration,
+    /// One shared budget covering invite `AUTH` plus the Noise handshake.
+    handshake_timeout: Duration,
+    /// Maximum concurrent inbound handshake candidates per chat listener.
+    max_handshake_candidates: usize,
+    /// Non-blocking pause before accepting again after a listener `accept` error.
+    accept_backoff: Duration,
+}
+
+impl Default for NetworkTimeouts {
+    fn default() -> Self {
+        Self {
+            pairing_timeout: Duration::from_secs(180),
+            connect_timeout: DIRECT_HANDSHAKE_TIMEOUT,
+            handshake_timeout: DIRECT_HANDSHAKE_TIMEOUT,
+            max_handshake_candidates: MAX_HANDSHAKE_CANDIDATES,
+            accept_backoff: ACCEPT_ERROR_BACKOFF,
+        }
+    }
+}
 
 /// Default relay baked into release builds (a single best-effort public onion
 /// service); `--relay` / `GUTTERNET_RELAY` override it.
@@ -254,6 +287,7 @@ struct Backend {
     vault_busy: bool,
     tor_failed: Option<String>,
     pending_resume: Vec<PendingResume>,
+    timeouts: NetworkTimeouts,
 }
 
 async fn run_backend(
@@ -284,6 +318,7 @@ async fn run_backend(
         vault_busy: false,
         tor_failed: None,
         pending_resume: Vec::new(),
+        timeouts: NetworkTimeouts::default(),
     };
     send_event(&proxy, BackendEvent::Vault(initial_vault_view));
     if config.ephemeral {
@@ -398,6 +433,7 @@ impl Backend {
             UiCommand::ConfirmSafetyCode { chat_id, accept } => {
                 self.cmd_confirm_safety_code(&chat_id, accept)
             }
+            UiCommand::CancelPairing { chat_id } => self.cmd_cancel_pairing(&chat_id),
             UiCommand::SendText { chat_id, body } => self.cmd_send_text(&chat_id, body),
             UiCommand::ResetContact { chat_id } => self.cmd_reset_contact(&chat_id),
             UiCommand::UnlockVault { passphrase } => self.cmd_unlock_vault(passphrase).await,
@@ -679,6 +715,7 @@ impl Backend {
         let tx = self.internal_tx.clone();
         let task_chat_id = chat_id.clone();
         let lang = self.lang();
+        let timeouts = self.timeouts;
         let handle = tokio::spawn(async move {
             run_chat_task(
                 lang,
@@ -687,6 +724,7 @@ impl Backend {
                 ChatTaskKind::Saved { saved, net },
                 task_rx,
                 tx,
+                timeouts,
             )
             .await;
         });
@@ -994,6 +1032,29 @@ impl Backend {
         self.emit_chats();
     }
 
+    /// Cancel an unfinished pairing or initial connection attempt immediately.
+    /// Aborts the chat task (dropping in-flight sockets and handshake state) and
+    /// marks the chat `Closed` without treating it as a key mismatch.
+    fn cmd_cancel_pairing(&mut self, chat_id: &str) {
+        let lang = self.lang();
+        let Some(chat) = self.chats.iter_mut().find(|c| c.view.id == chat_id) else {
+            return;
+        };
+        if !matches!(
+            chat.view.phase,
+            ChatPhase::WaitingPeer | ChatPhase::AwaitingSas | ChatPhase::Connecting
+        ) {
+            return;
+        }
+        if let Some(abort) = chat.task_abort.take() {
+            abort.abort();
+        }
+        chat.view.phase = ChatPhase::Closed;
+        chat.view.key_mismatch = false;
+        chat.view.status_text = lang.tr(Key::StatusPairingCancelled).to_string();
+        self.emit_chats();
+    }
+
     /// Forget a contact that is blocked by a changed peer key. The caller has
     /// already confirmed the destructive reset in the UI; this only acts while
     /// the mismatch is still active and aborts the chat task.
@@ -1069,8 +1130,9 @@ impl Backend {
         let (task_tx, task_rx) = unbounded_channel();
         let tx = self.internal_tx.clone();
         let lang = self.lang();
+        let timeouts = self.timeouts;
         let handle = tokio::spawn(async move {
-            run_chat_task(lang, chat_id, identity, kind, task_rx, tx).await;
+            run_chat_task(lang, chat_id, identity, kind, task_rx, tx, timeouts).await;
         });
         let abort = handle.abort_handle();
         self.task_handles.push(handle);
@@ -1273,28 +1335,23 @@ async fn run_chat_task(
     kind: ChatTaskKind,
     cmd_rx: UnboundedReceiver<ChatTaskCommand>,
     tx: UnboundedSender<InternalEvent>,
+    timeouts: NetworkTimeouts,
 ) {
+    let meta = ChatTaskMeta {
+        id: &chat_id,
+        lang,
+        timeouts,
+    };
     let result = match kind {
         ChatTaskKind::Code { code, relay, net } => {
-            run_code(
-                ChatTaskMeta { id: &chat_id, lang },
-                identity,
-                code,
-                relay,
-                net,
-                cmd_rx,
-                &tx,
-            )
-            .await
+            run_code(meta, identity, code, relay, net, cmd_rx, &tx).await
         }
-        ChatTaskKind::InviteHost { net } => {
-            run_invite_host(lang, &chat_id, identity, net, cmd_rx, &tx).await
-        }
+        ChatTaskKind::InviteHost { net } => run_invite_host(meta, identity, net, cmd_rx, &tx).await,
         ChatTaskKind::InviteGuest { invite, net } => {
-            run_invite_guest(lang, &chat_id, identity, invite, net, cmd_rx, &tx).await
+            run_invite_guest(meta, identity, invite, net, cmd_rx, &tx).await
         }
         ChatTaskKind::Saved { saved, net } => {
-            run_saved_chat(lang, &chat_id, identity, saved, net, cmd_rx, &tx).await
+            run_saved_chat(meta, identity, saved, net, cmd_rx, &tx).await
         }
     };
     if let Err(err) = result {
@@ -1315,6 +1372,16 @@ async fn run_chat_task(
 struct ChatTaskMeta<'a> {
     id: &'a str,
     lang: Lang,
+    timeouts: NetworkTimeouts,
+}
+
+struct CodeRendezvous {
+    listener: TcpListener,
+    published: PublishedOnion,
+    role: Role,
+    peer_hello: PeerHello,
+    prologue: [u8; 32],
+    sas: String,
 }
 
 async fn run_code(
@@ -1326,99 +1393,143 @@ async fn run_code(
     mut cmd_rx: UnboundedReceiver<ChatTaskCommand>,
     tx: &UnboundedSender<InternalEvent>,
 ) -> Result<()> {
-    let ChatTaskMeta { id: chat_id, lang } = meta;
-    let (listener, addr) = net.bind_listener().await?;
-    let published = net.publish_onion(addr.port()).await?;
-    let stream = net
-        .connect(&relay.host, relay.port)
+    let ChatTaskMeta {
+        id: chat_id,
+        lang,
+        timeouts,
+    } = meta;
+    // One shared deadline bounds the entire relay rendezvous; dropping the
+    // future on timeout or task abort also drops the relay connection.
+    let pairing_deadline = Instant::now() + timeouts.pairing_timeout;
+    let rendezvous = async {
+        let (listener, addr) = net.bind_listener().await?;
+        let published = net.publish_onion(addr.port()).await?;
+        let stream = timeout(
+            timeouts.connect_timeout,
+            net.connect(&relay.host, relay.port),
+        )
         .await
+        .context("relay connect timeout")?
         .with_context(|| lang.connect_relay_error(&relay.display()))?;
-    let (relay_role, mut relay_conn) = client_join(stream, code.slot())
-        .await
-        .context(lang.tr(Key::ErrJoinRelay))?;
-    let role = match relay_role {
-        RelayRole::A => Role::A,
-        RelayRole::B => Role::B,
-    };
-    update(
-        tx,
-        chat_id,
-        ChatUpdate::Phase {
-            phase: ChatPhase::WaitingPeer,
-            status_text: lang.tr(Key::StatusPeerFoundPake).to_string(),
-        },
-    );
+        let (relay_role, mut relay_conn) = client_join(stream, code.slot())
+            .await
+            .context(lang.tr(Key::ErrJoinRelay))?;
+        let role = match relay_role {
+            RelayRole::A => Role::A,
+            RelayRole::B => Role::B,
+        };
+        update(
+            tx,
+            chat_id,
+            ChatUpdate::Phase {
+                phase: ChatPhase::WaitingPeer,
+                status_text: lang.tr(Key::StatusPeerFoundPake).to_string(),
+            },
+        );
 
-    // PAKE exchange through the relay.
-    let (pake_state, my_pake) = pake_start(role, &code)?;
-    let peer_pake = match role {
-        Role::A => {
-            relay_conn
-                .send_frame(&my_pake)
-                .await
-                .context(lang.tr(Key::ErrSendPake))?;
-            relay_conn
-                .recv_frame()
-                .await
-                .context(lang.tr(Key::ErrWaitPeerPake))?
-        }
-        Role::B => {
-            let msg = relay_conn
-                .recv_frame()
-                .await
-                .context(lang.tr(Key::ErrWaitPeerPake))?;
-            relay_conn
-                .send_frame(&my_pake)
-                .await
-                .context(lang.tr(Key::ErrSendPake))?;
-            msg
-        }
-    };
-    let keys = pake_state.finish(&peer_pake)?;
+        // PAKE exchange through the relay (`finish` is local CPU work).
+        let (pake_state, my_pake) = pake_start(role, &code)?;
+        let peer_pake = match role {
+            Role::A => {
+                relay_conn
+                    .send_frame(&my_pake)
+                    .await
+                    .context(lang.tr(Key::ErrSendPake))?;
+                relay_conn
+                    .recv_frame()
+                    .await
+                    .context(lang.tr(Key::ErrWaitPeerPake))?
+            }
+            Role::B => {
+                let msg = relay_conn
+                    .recv_frame()
+                    .await
+                    .context(lang.tr(Key::ErrWaitPeerPake))?;
+                relay_conn
+                    .send_frame(&my_pake)
+                    .await
+                    .context(lang.tr(Key::ErrSendPake))?;
+                msg
+            }
+        };
+        let keys = pake_state.finish(&peer_pake)?;
 
-    // Authenticated hello exchange: onion addresses and Noise static keys.
-    let own_hello = PeerHello::new(
-        identity.public_bytes(),
-        published.host.clone(),
-        published.advertised_port,
-    );
-    let peer_hello = match role {
-        Role::A => {
-            let sealed = keys.seal_hello(Role::A, &own_hello)?;
-            relay_conn
-                .send_frame(&sealed)
-                .await
-                .context(lang.tr(Key::ErrSendHello))?;
-            let data = relay_conn
-                .recv_frame()
-                .await
-                .context(lang.tr(Key::ErrWaitPeerHello))?;
-            keys.open_hello(Role::B, &data)?
-        }
-        Role::B => {
-            let data = relay_conn
-                .recv_frame()
-                .await
-                .context(lang.tr(Key::ErrWaitPeerHello))?;
-            let hello = keys.open_hello(Role::A, &data)?;
-            let sealed = keys.seal_hello(Role::B, &own_hello)?;
-            relay_conn
-                .send_frame(&sealed)
-                .await
-                .context(lang.tr(Key::ErrSendHello))?;
-            hello
+        // Authenticated hello exchange: onion addresses and Noise static keys.
+        let own_hello = PeerHello::new(
+            identity.public_bytes(),
+            published.host.clone(),
+            published.advertised_port,
+        );
+        let peer_hello = match role {
+            Role::A => {
+                let sealed = keys.seal_hello(Role::A, &own_hello)?;
+                relay_conn
+                    .send_frame(&sealed)
+                    .await
+                    .context(lang.tr(Key::ErrSendHello))?;
+                let data = relay_conn
+                    .recv_frame()
+                    .await
+                    .context(lang.tr(Key::ErrWaitPeerHello))?;
+                keys.open_hello(Role::B, &data)?
+            }
+            Role::B => {
+                let data = relay_conn
+                    .recv_frame()
+                    .await
+                    .context(lang.tr(Key::ErrWaitPeerHello))?;
+                let hello = keys.open_hello(Role::A, &data)?;
+                let sealed = keys.seal_hello(Role::B, &own_hello)?;
+                relay_conn
+                    .send_frame(&sealed)
+                    .await
+                    .context(lang.tr(Key::ErrSendHello))?;
+                hello
+            }
+        };
+        // The rendezvous relay is no longer needed once both hellos are exchanged.
+        drop(relay_conn);
+
+        let peer_identity = peer_hello.identity_bytes()?;
+        let (id_a, id_b) = match role {
+            Role::A => (identity.public_bytes(), peer_identity),
+            Role::B => (peer_identity, identity.public_bytes()),
+        };
+        let sas = keys.sas(&id_a, &id_b);
+        let prologue = keys.prologue(&id_a, &id_b);
+        Ok(CodeRendezvous {
+            listener,
+            published,
+            role,
+            peer_hello,
+            prologue,
+            sas,
+        })
+    };
+    let CodeRendezvous {
+        listener,
+        published,
+        role,
+        peer_hello,
+        prologue,
+        sas,
+    } = match timeout_at(pairing_deadline, rendezvous).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(err)) => return Err(err),
+        Err(_) => {
+            update(
+                tx,
+                chat_id,
+                ChatUpdate::Phase {
+                    phase: ChatPhase::Closed,
+                    status_text: lang.tr(Key::StatusPairingTimeout).to_string(),
+                },
+            );
+            return Ok(());
         }
     };
-    // The rendezvous relay is no longer needed once both hellos are exchanged.
-    drop(relay_conn);
 
     let peer_identity = peer_hello.identity_bytes()?;
-    let (id_a, id_b) = match role {
-        Role::A => (identity.public_bytes(), peer_identity),
-        Role::B => (peer_identity, identity.public_bytes()),
-    };
-    let sas = keys.sas(&id_a, &id_b);
-    let prologue = keys.prologue(&id_a, &id_b);
     update(tx, chat_id, ChatUpdate::SasReady { sas });
 
     // Wait for the user to compare the SAS out of band.
@@ -1489,6 +1600,7 @@ async fn run_code(
             listener: listener_opt,
             mode,
             contact: Some(contact),
+            timeouts,
         },
         cmd_rx,
         tx,
@@ -1497,13 +1609,17 @@ async fn run_code(
 }
 
 async fn run_invite_host(
-    lang: Lang,
-    chat_id: &str,
+    meta: ChatTaskMeta<'_>,
     identity: Identity,
     net: Net,
     cmd_rx: UnboundedReceiver<ChatTaskCommand>,
     tx: &UnboundedSender<InternalEvent>,
 ) -> Result<()> {
+    let ChatTaskMeta {
+        id: chat_id,
+        lang,
+        timeouts,
+    } = meta;
     let (listener, addr) = net.bind_listener().await?;
     let published = net.publish_onion(addr.port()).await?;
     let token = generate_invite_token();
@@ -1549,6 +1665,7 @@ async fn run_invite_host(
             listener: Some(listener),
             mode,
             contact: Some(contact),
+            timeouts,
         },
         cmd_rx,
         tx,
@@ -1557,14 +1674,18 @@ async fn run_invite_host(
 }
 
 async fn run_invite_guest(
-    lang: Lang,
-    chat_id: &str,
+    meta: ChatTaskMeta<'_>,
     identity: Identity,
     invite: Invite,
     net: Net,
     cmd_rx: UnboundedReceiver<ChatTaskCommand>,
     tx: &UnboundedSender<InternalEvent>,
 ) -> Result<()> {
+    let ChatTaskMeta {
+        id: chat_id,
+        lang,
+        timeouts,
+    } = meta;
     let prologue = invite_prologue(&invite.token);
     let mode = DirectMode::InviteDial {
         host: invite.onion_address.clone(),
@@ -1590,6 +1711,7 @@ async fn run_invite_guest(
             listener: None,
             mode,
             contact: Some(contact),
+            timeouts,
         },
         cmd_rx,
         tx,
@@ -1598,14 +1720,18 @@ async fn run_invite_guest(
 }
 
 async fn run_saved_chat(
-    lang: Lang,
-    chat_id: &str,
+    meta: ChatTaskMeta<'_>,
     identity: Identity,
     saved: SavedChat,
     net: Net,
     cmd_rx: UnboundedReceiver<ChatTaskCommand>,
     tx: &UnboundedSender<InternalEvent>,
 ) -> Result<()> {
+    let ChatTaskMeta {
+        id: chat_id,
+        lang,
+        timeouts,
+    } = meta;
     match saved.role {
         SavedRole::Listener => {
             let onion = saved
@@ -1645,6 +1771,7 @@ async fn run_saved_chat(
                     listener: Some(listener),
                     mode,
                     contact: None,
+                    timeouts,
                 },
                 cmd_rx,
                 tx,
@@ -1678,6 +1805,7 @@ async fn run_saved_chat(
                     listener: None,
                     mode,
                     contact: None,
+                    timeouts,
                 },
                 cmd_rx,
                 tx,
@@ -1804,36 +1932,37 @@ async fn accept_connection(
     mode: &DirectMode,
     identity: &Identity,
     pinned: Option<[u8; 32]>,
+    timeouts: &NetworkTimeouts,
 ) -> Result<Acquired> {
     let _ = tcp.set_nodelay(true);
-    let mut stream: BoxStream = Box::new(tcp);
-    let (expected, prologue) = match mode {
-        DirectMode::CodeListen {
-            expected_remote,
-            prologue,
-        }
-        | DirectMode::SavedListen {
-            expected_remote,
-            prologue,
-        } => (Some(*expected_remote), *prologue),
-        DirectMode::InviteListen { token, prologue } => {
-            server_auth(&mut stream, token).await?;
-            (pinned, *prologue)
-        }
-        _ => bail!("inbound connection is not expected in this mode"),
-    };
-    let session = timeout(
-        DIRECT_HANDSHAKE_TIMEOUT,
-        accept_noise(&mut stream, identity, expected.as_ref(), &prologue),
-    )
-    .await
-    .context("Noise handshake timeout")??;
-    Ok(Acquired {
-        stream,
-        channel: session.channel,
-        remote_static: session.remote_static,
-        handshake_hash: session.handshake_hash,
+    let deadline = Instant::now() + timeouts.handshake_timeout;
+    timeout_at(deadline, async {
+        let mut stream: BoxStream = Box::new(tcp);
+        let (expected, prologue) = match mode {
+            DirectMode::CodeListen {
+                expected_remote,
+                prologue,
+            }
+            | DirectMode::SavedListen {
+                expected_remote,
+                prologue,
+            } => (Some(*expected_remote), *prologue),
+            DirectMode::InviteListen { token, prologue } => {
+                server_auth(&mut stream, token).await?;
+                (pinned, *prologue)
+            }
+            _ => bail!("inbound connection is not expected in this mode"),
+        };
+        let session = accept_noise(&mut stream, identity, expected.as_ref(), &prologue).await?;
+        Ok(Acquired {
+            stream,
+            channel: session.channel,
+            remote_static: session.remote_static,
+            handshake_hash: session.handshake_hash,
+        })
     })
+    .await
+    .context("inbound AUTH/Noise handshake timeout")?
 }
 
 async fn dial_connection(
@@ -1841,6 +1970,7 @@ async fn dial_connection(
     net: &Net,
     identity: &Identity,
     pinned: Option<[u8; 32]>,
+    timeouts: &NetworkTimeouts,
 ) -> Result<Acquired> {
     let (host, port, token, prologue, expected) = match mode {
         DirectMode::CodeDial {
@@ -1882,26 +2012,24 @@ async fn dial_connection(
         ),
         _ => bail!("outbound connection is not expected in this mode"),
     };
-    let mut stream = timeout(DIRECT_HANDSHAKE_TIMEOUT, net.connect(host, port))
+    let mut stream = timeout(timeouts.connect_timeout, net.connect(host, port))
         .await
         .context("connect timeout")??;
-    if let Some(token) = token {
-        timeout(Duration::from_secs(10), client_auth(&mut stream, token))
-            .await
-            .context("AUTH timeout")??;
-    }
-    let session = timeout(
-        DIRECT_HANDSHAKE_TIMEOUT,
-        dial_noise(&mut stream, identity, expected.as_ref(), &prologue),
-    )
-    .await
-    .context("Noise handshake timeout")??;
-    Ok(Acquired {
-        stream,
-        channel: session.channel,
-        remote_static: session.remote_static,
-        handshake_hash: session.handshake_hash,
+    let deadline = Instant::now() + timeouts.handshake_timeout;
+    timeout_at(deadline, async {
+        if let Some(token) = token {
+            client_auth(&mut stream, token).await?;
+        }
+        let session = dial_noise(&mut stream, identity, expected.as_ref(), &prologue).await?;
+        Ok(Acquired {
+            stream,
+            channel: session.channel,
+            remote_static: session.remote_static,
+            handshake_hash: session.handshake_hash,
+        })
     })
+    .await
+    .context("outbound AUTH/Noise handshake timeout")?
 }
 
 fn is_identity_mismatch(err: &anyhow::Error) -> bool {
@@ -1919,6 +2047,7 @@ struct DirectContext {
     listener: Option<TcpListener>,
     mode: DirectMode,
     contact: Option<ContactContext>,
+    timeouts: NetworkTimeouts,
 }
 
 async fn run_direct(
@@ -1934,6 +2063,7 @@ async fn run_direct(
         listener,
         mode,
         contact,
+        timeouts,
     } = context;
     let can_dial = matches!(
         mode,
@@ -1971,6 +2101,11 @@ async fn run_direct(
     );
     dial_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+    let max_candidates = timeouts.max_handshake_candidates.max(1);
+    let mut candidates: JoinSet<Result<Acquired>> = JoinSet::new();
+    let mut dial_fut: Option<Pin<Box<dyn Future<Output = Result<Acquired>> + Send>>> = None;
+    let mut accept_cooldown: Option<Pin<Box<Sleep>>> = None;
+
     loop {
         // ---- Offline / waiting for a connection --------------------------------
         let acquired: Acquired = loop {
@@ -1980,33 +2115,64 @@ async fn run_direct(
                         Some(ChatTaskCommand::SendText { id, body }) => {
                             unacked.push_back(ChatMessage::Text { id, body });
                         }
-                        None => return Ok(()),
+                        None => {
+                            candidates.abort_all();
+                            while candidates.join_next().await.is_some() {}
+                            return Ok(());
+                        }
                         Some(ChatTaskCommand::ConfirmSas(_))
                         | Some(ChatTaskCommand::ConfirmSafetyCode(_)) => {}
                     }
                 }
-                accepted = accept_any(listener.as_ref()) => {
+                joined = candidates.join_next(), if !candidates.is_empty() => {
+                    match joined {
+                        Some(Ok(Ok(acquired))) => break acquired,
+                        Some(Ok(Err(err))) => {
+                            tracing::debug!(chat_id, error = %format!("{err:#}"), "inbound direct connection rejected");
+                            if is_identity_mismatch(&err) && !key_mismatch_reported {
+                                key_mismatch_reported = true;
+                                update(tx, chat_id, ChatUpdate::KeyMismatch);
+                            }
+                        }
+                        Some(Err(err)) => {
+                            tracing::debug!(chat_id, error = %err, "inbound handshake task failed to join");
+                        }
+                        None => {}
+                    }
+                }
+                accepted = accept_any(listener.as_ref()),
+                    if listener.is_some() && accept_cooldown.is_none() && candidates.len() < max_candidates =>
+                {
                     match accepted {
                         Ok((tcp, _)) => {
-                            match accept_connection(tcp, &mode, &identity, pinned).await {
-                                Ok(acquired) => break acquired,
-                                Err(err) => {
-                                    tracing::debug!(chat_id, error = %format!("{err:#}"), "inbound direct connection rejected");
-                                    if is_identity_mismatch(&err) && !key_mismatch_reported {
-                                        key_mismatch_reported = true;
-                                        update(tx, chat_id, ChatUpdate::KeyMismatch);
-                                    }
-                                }
-                            }
+                            let mode = mode.clone();
+                            let identity = identity.clone();
+                            candidates.spawn(async move {
+                                accept_connection(tcp, &mode, &identity, pinned, &timeouts).await
+                            });
                         }
                         Err(err) => {
                             tracing::debug!(chat_id, error = %err, "accept failed");
-                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            accept_cooldown = Some(Box::pin(tokio::time::sleep(timeouts.accept_backoff)));
                         }
                     }
                 }
-                _ = dial_interval.tick(), if can_dial => {
-                    match dial_connection(&mode, &net, &identity, pinned).await {
+                _ = async {
+                    match accept_cooldown.as_mut() {
+                        Some(sleep) => sleep.await,
+                        None => std::future::pending().await,
+                    }
+                }, if accept_cooldown.is_some() => {
+                    accept_cooldown = None;
+                }
+                dial_res = async {
+                    match dial_fut.as_mut() {
+                        Some(fut) => fut.as_mut().await,
+                        None => std::future::pending().await,
+                    }
+                }, if dial_fut.is_some() => {
+                    dial_fut = None;
+                    match dial_res {
                         Ok(acquired) => break acquired,
                         Err(err) => {
                             tracing::debug!(chat_id, error = %format!("{err:#}"), "dial attempt failed");
@@ -2017,8 +2183,21 @@ async fn run_direct(
                         }
                     }
                 }
+                _ = dial_interval.tick(), if can_dial && dial_fut.is_none() => {
+                    let mode = mode.clone();
+                    let net = net.clone();
+                    let identity = identity.clone();
+                    dial_fut = Some(Box::pin(async move {
+                        dial_connection(&mode, &net, &identity, pinned, &timeouts).await
+                    }));
+                }
             }
         };
+        // One candidate won: cancel and cleanly finish every other handshake
+        // attempt before pinning keys or creating transport readers.
+        candidates.abort_all();
+        while candidates.join_next().await.is_some() {}
+        dial_fut = None;
 
         key_mismatch_reported = false;
         // Pin the remote key on first invite connection (TOFU) and remember it.
@@ -2366,6 +2545,7 @@ mod tests {
             },
             cmd_rx_a,
             tx_a,
+            NetworkTimeouts::default(),
         ));
         tokio::time::sleep(Duration::from_millis(100)).await;
         let task_b = tokio::spawn(run_chat_task(
@@ -2378,6 +2558,7 @@ mod tests {
             },
             cmd_rx_b,
             tx_b,
+            NetworkTimeouts::default(),
         ));
         wait_chat_update(&mut rx_a, |u| {
             matches!(
@@ -2449,6 +2630,7 @@ mod tests {
                 },
                 &server_id,
                 Some(expected_b),
+                &NetworkTimeouts::default(),
             )
             .await
         });
@@ -2462,6 +2644,7 @@ mod tests {
             &Net::Local,
             &id_c,
             Some(id_a.public_bytes()),
+            &NetworkTimeouts::default(),
         )
         .await;
         let accept_err = match accept.await.unwrap() {
@@ -2485,6 +2668,7 @@ mod tests {
                 },
                 &server_id,
                 Some(expected_b),
+                &NetworkTimeouts::default(),
             )
             .await
         });
@@ -2498,6 +2682,7 @@ mod tests {
             &Net::Local,
             &id_b,
             Some(id_a.public_bytes()),
+            &NetworkTimeouts::default(),
         )
         .await
         {
@@ -2548,6 +2733,7 @@ mod tests {
             },
             cmd_rx,
             tx,
+            NetworkTimeouts::default(),
         ));
 
         // Keep dialing with a different key until the saved listener is up.
@@ -2563,6 +2749,7 @@ mod tests {
                     &Net::Local,
                     &id_c,
                     Some(id_a.public_bytes()),
+                    &NetworkTimeouts::default(),
                 )
                 .await;
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2755,6 +2942,7 @@ mod tests {
             },
             cmd_rx_b,
             tx_b,
+            NetworkTimeouts::default(),
         ));
 
         // No listener exists yet: B is offline and queues outgoing messages.
@@ -2794,6 +2982,7 @@ mod tests {
             },
             cmd_rx_a,
             tx_a,
+            NetworkTimeouts::default(),
         ));
 
         let first = wait_chat_update(&mut rx_a, |u| matches!(u, ChatUpdate::PeerText { .. })).await;
@@ -2851,6 +3040,7 @@ mod tests {
             },
             cmd_rx_a,
             tx_a.clone(),
+            NetworkTimeouts::default(),
         ));
         tokio::time::sleep(Duration::from_millis(50)).await;
         let (cmd_tx_b, cmd_rx_b) = unbounded_channel();
@@ -2864,6 +3054,7 @@ mod tests {
             },
             cmd_rx_b,
             tx_b,
+            NetworkTimeouts::default(),
         ));
         wait_chat_update(&mut rx_a, |u| {
             matches!(
@@ -2937,6 +3128,7 @@ mod tests {
             },
             cmd_rx_a2,
             tx_a,
+            NetworkTimeouts::default(),
         ));
 
         let retried =
@@ -2974,6 +3166,7 @@ mod tests {
             ChatTaskKind::InviteHost { net: Net::Local },
             cmd_rx_a,
             tx_a,
+            NetworkTimeouts::default(),
         ));
         let invite_url = match wait_chat_update(&mut rx_a, |u| {
             matches!(u, ChatUpdate::InviteReady { .. })
@@ -2997,6 +3190,7 @@ mod tests {
             },
             cmd_rx_b,
             tx_b,
+            NetworkTimeouts::default(),
         ));
 
         let code_a =
@@ -3079,5 +3273,496 @@ mod tests {
         drop(cmd_tx_b);
         task_a.abort();
         task_b.abort();
+    }
+
+    async fn assert_tcp_closed(stream: &mut TcpStream, label: &str) {
+        let mut buf = [0u8; 64];
+        let res = timeout(Duration::from_secs(3), stream.read(&mut buf)).await;
+        assert!(
+            matches!(res, Ok(Ok(0)) | Ok(Err(_))),
+            "{label}: expected peer socket to be closed, got {res:?}"
+        );
+    }
+
+    fn invite_listen_timeouts(handshake_timeout: Duration) -> NetworkTimeouts {
+        NetworkTimeouts {
+            handshake_timeout,
+            ..NetworkTimeouts::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn invite_silent_and_stuck_candidates_do_not_block_valid_peer_or_pin() {
+        let id_a = Identity::generate().unwrap();
+        let id_b = Identity::generate().unwrap();
+        // Long enough that neither slow candidate times out before the peer wins.
+        let timeouts = invite_listen_timeouts(Duration::from_secs(15));
+        let (tx_a, mut rx_a) = unbounded_channel();
+        let (cmd_tx_a, cmd_rx_a) = unbounded_channel();
+        let task_a = tokio::spawn(run_chat_task(
+            Lang::English,
+            "invite-slow-host".into(),
+            id_a,
+            ChatTaskKind::InviteHost { net: Net::Local },
+            cmd_rx_a,
+            tx_a,
+            timeouts,
+        ));
+        let invite_url = match wait_chat_update(&mut rx_a, |u| {
+            matches!(u, ChatUpdate::InviteReady { .. })
+        })
+        .await
+        {
+            ChatUpdate::InviteReady { invite } => invite,
+            _ => unreachable!(),
+        };
+        let invite = parse_invite_for_net(&Net::Local, &invite_url).unwrap();
+
+        // `silent` is opened before `slow`. `slow` receiving OK proves `silent`
+        // was already accepted into its own candidate task (FIFO accept order).
+        let mut silent = TcpStream::connect(("127.0.0.1", invite.port))
+            .await
+            .unwrap();
+        let mut slow = TcpStream::connect(("127.0.0.1", invite.port))
+            .await
+            .unwrap();
+        slow.write_all(format!("AUTH {}\n", invite.token).as_bytes())
+            .await
+            .unwrap();
+        slow.flush().await.unwrap();
+        let ok = timeout(Duration::from_secs(2), read_line_limited(&mut slow, 16))
+            .await
+            .expect("OK reply timeout")
+            .expect("read OK reply");
+        assert_eq!(ok, "OK");
+        // `slow` now stalls at the start of Noise (responder expects msg 1 first).
+
+        let (tx_b, mut rx_b) = unbounded_channel();
+        let (cmd_tx_b, cmd_rx_b) = unbounded_channel();
+        let task_b = tokio::spawn(run_chat_task(
+            Lang::English,
+            "invite-slow-guest".into(),
+            id_b,
+            ChatTaskKind::InviteGuest {
+                invite: invite.clone(),
+                net: Net::Local,
+            },
+            cmd_rx_b,
+            tx_b,
+            timeouts,
+        ));
+
+        // Both safety-code gates must be reached well before the 15s candidate timeout.
+        timeout(Duration::from_secs(4), async {
+            wait_chat_update(&mut rx_a, |u| matches!(u, ChatUpdate::SafetyCode { .. })).await;
+            wait_chat_update(&mut rx_a, |u| {
+                matches!(
+                    u,
+                    ChatUpdate::Phase {
+                        phase: ChatPhase::AwaitingSafetyCode,
+                        ..
+                    }
+                )
+            })
+            .await;
+            wait_chat_update(&mut rx_b, |u| matches!(u, ChatUpdate::SafetyCode { .. })).await;
+            wait_chat_update(&mut rx_b, |u| {
+                matches!(
+                    u,
+                    ChatUpdate::Phase {
+                        phase: ChatPhase::AwaitingSafetyCode,
+                        ..
+                    }
+                )
+            })
+            .await;
+        })
+        .await
+        .expect("safety-code gate blocked by stalled candidates");
+
+        cmd_tx_a
+            .send(ChatTaskCommand::ConfirmSafetyCode(true))
+            .unwrap();
+        cmd_tx_b
+            .send(ChatTaskCommand::ConfirmSafetyCode(true))
+            .unwrap();
+        wait_chat_update(&mut rx_a, |u| {
+            matches!(
+                u,
+                ChatUpdate::Phase {
+                    phase: ChatPhase::Online,
+                    ..
+                }
+            )
+        })
+        .await;
+        wait_chat_update(&mut rx_b, |u| {
+            matches!(
+                u,
+                ChatUpdate::Phase {
+                    phase: ChatPhase::Online,
+                    ..
+                }
+            )
+        })
+        .await;
+
+        // Losing candidates must be cancelled and their sockets closed.
+        assert_tcp_closed(&mut silent, "silent AUTH loser").await;
+        assert_tcp_closed(&mut slow, "stuck Noise loser").await;
+
+        // Valid channel is intact and works after discarding other candidates.
+        cmd_tx_b
+            .send(ChatTaskCommand::SendText {
+                id: "after-slow".into(),
+                body: "works".into(),
+            })
+            .unwrap();
+        wait_chat_update(&mut rx_a, |u| {
+            matches!(u, ChatUpdate::PeerText { id, body } if id == "after-slow" && body == "works")
+        })
+        .await;
+
+        drop(cmd_tx_a);
+        drop(cmd_tx_b);
+        task_a.abort();
+        task_b.abort();
+    }
+
+    #[tokio::test]
+    async fn invite_partial_auth_times_out_and_listener_recovers() {
+        let id_a = Identity::generate().unwrap();
+        let id_b = Identity::generate().unwrap();
+        let timeouts = invite_listen_timeouts(Duration::from_millis(400));
+        let (tx_a, mut rx_a) = unbounded_channel();
+        let (cmd_tx_a, cmd_rx_a) = unbounded_channel();
+        let task_a = tokio::spawn(run_chat_task(
+            Lang::Russian,
+            "invite-partial-host".into(),
+            id_a,
+            ChatTaskKind::InviteHost { net: Net::Local },
+            cmd_rx_a,
+            tx_a,
+            timeouts,
+        ));
+        let invite_url = match wait_chat_update(&mut rx_a, |u| {
+            matches!(u, ChatUpdate::InviteReady { .. })
+        })
+        .await
+        {
+            ChatUpdate::InviteReady { invite } => invite,
+            _ => unreachable!(),
+        };
+        let invite = parse_invite_for_net(&Net::Local, &invite_url).unwrap();
+
+        let mut partial = TcpStream::connect(("127.0.0.1", invite.port))
+            .await
+            .unwrap();
+        partial
+            .write_all(b"AUTH partial-without-newline")
+            .await
+            .unwrap();
+        partial.flush().await.unwrap();
+        let started = Instant::now();
+        assert_tcp_closed(&mut partial, "partial AUTH").await;
+        assert!(
+            started.elapsed() >= Duration::from_millis(350),
+            "partial AUTH must close on the handshake deadline, closed after {:?}",
+            started.elapsed()
+        );
+
+        // Listener remains healthy and pins only the valid second client.
+        let (tx_b, _rx_b) = unbounded_channel();
+        let (cmd_tx_b, cmd_rx_b) = unbounded_channel();
+        let task_b = tokio::spawn(run_chat_task(
+            Lang::Russian,
+            "invite-partial-guest".into(),
+            id_b,
+            ChatTaskKind::InviteGuest {
+                invite: invite.clone(),
+                net: Net::Local,
+            },
+            cmd_rx_b,
+            tx_b,
+            NetworkTimeouts::default(),
+        ));
+        wait_chat_update(&mut rx_a, |u| {
+            matches!(
+                u,
+                ChatUpdate::Phase {
+                    phase: ChatPhase::AwaitingSafetyCode,
+                    ..
+                }
+            )
+        })
+        .await;
+
+        drop(cmd_tx_a);
+        drop(cmd_tx_b);
+        task_a.abort();
+        task_b.abort();
+    }
+
+    #[tokio::test]
+    async fn invite_candidate_concurrency_limit_caps_parallel_handshakes() {
+        let id_a = Identity::generate().unwrap();
+        let timeouts = NetworkTimeouts {
+            max_handshake_candidates: 2,
+            handshake_timeout: Duration::from_secs(30),
+            ..NetworkTimeouts::default()
+        };
+        let (tx_a, mut rx_a) = unbounded_channel();
+        let (_cmd_tx_a, cmd_rx_a) = unbounded_channel();
+        let task_a = tokio::spawn(run_chat_task(
+            Lang::English,
+            "invite-cap-host".into(),
+            id_a,
+            ChatTaskKind::InviteHost { net: Net::Local },
+            cmd_rx_a,
+            tx_a,
+            timeouts,
+        ));
+        let invite_url = match wait_chat_update(&mut rx_a, |u| {
+            matches!(u, ChatUpdate::InviteReady { .. })
+        })
+        .await
+        {
+            ChatUpdate::InviteReady { invite } => invite,
+            _ => unreachable!(),
+        };
+        let invite = parse_invite_for_net(&Net::Local, &invite_url).unwrap();
+
+        // C1 and C2 connect first and stay silent, holding both slots. C3 queues behind.
+        let c1 = TcpStream::connect(("127.0.0.1", invite.port))
+            .await
+            .unwrap();
+        let c2 = TcpStream::connect(("127.0.0.1", invite.port))
+            .await
+            .unwrap();
+        let mut c3 = TcpStream::connect(("127.0.0.1", invite.port))
+            .await
+            .unwrap();
+        c3.write_all(format!("AUTH {}\n", invite.token).as_bytes())
+            .await
+            .unwrap();
+        c3.flush().await.unwrap();
+
+        // While C1 and C2 hold the only two candidate slots, C3 cannot be accepted
+        // and answered early, regardless of scheduling delays.
+        let early = timeout(Duration::from_millis(400), read_line_limited(&mut c3, 16)).await;
+        assert!(
+            early.is_err(),
+            "third candidate must not start AUTH handshake above limit"
+        );
+
+        // Freeing slots by closing C1/C2 lets the queued client proceed.
+        drop(c1);
+        drop(c2);
+        let ok = timeout(Duration::from_secs(3), read_line_limited(&mut c3, 16))
+            .await
+            .expect("queued candidate never proceeded after slots freed")
+            .expect("read OK for queued candidate");
+        assert_eq!(ok, "OK");
+
+        drop(c3);
+        task_a.abort();
+    }
+
+    #[tokio::test]
+    async fn invite_stuck_noise_candidates_do_not_block_cmd_rx_close() {
+        let id_a = Identity::generate().unwrap();
+        let timeouts = invite_listen_timeouts(Duration::from_secs(60));
+        let (tx_a, mut rx_a) = unbounded_channel();
+        let (cmd_tx_a, cmd_rx_a) = unbounded_channel();
+        let task_a = tokio::spawn(run_chat_task(
+            Lang::English,
+            "invite-stuck-cmd".into(),
+            id_a,
+            ChatTaskKind::InviteHost { net: Net::Local },
+            cmd_rx_a,
+            tx_a,
+            timeouts,
+        ));
+        let invite_url = match wait_chat_update(&mut rx_a, |u| {
+            matches!(u, ChatUpdate::InviteReady { .. })
+        })
+        .await
+        {
+            ChatUpdate::InviteReady { invite } => invite,
+            _ => unreachable!(),
+        };
+        let invite = parse_invite_for_net(&Net::Local, &invite_url).unwrap();
+
+        let mut first = TcpStream::connect(("127.0.0.1", invite.port))
+            .await
+            .unwrap();
+        first
+            .write_all(format!("AUTH {}\n", invite.token).as_bytes())
+            .await
+            .unwrap();
+        first.flush().await.unwrap();
+        let ok = timeout(Duration::from_secs(2), read_line_limited(&mut first, 16))
+            .await
+            .expect("OK timeout")
+            .expect("read OK");
+        assert_eq!(ok, "OK");
+
+        // Fill the rest of the default candidate slots with silent AUTH clients.
+        let mut fillers = Vec::new();
+        for _ in 0..(MAX_HANDSHAKE_CANDIDATES - 1) {
+            fillers.push(
+                TcpStream::connect(("127.0.0.1", invite.port))
+                    .await
+                    .unwrap(),
+            );
+        }
+
+        // Closing the command sender is a cmd_rx event; it must be handled
+        // promptly even though all candidate slots are busy with stuck clients.
+        drop(cmd_tx_a);
+        timeout(Duration::from_secs(2), task_a)
+            .await
+            .expect("chat task did not exit promptly on cmd_rx close")
+            .expect("chat task join error");
+        assert_tcp_closed(&mut first, "stuck Noise candidate on task close").await;
+        while let Some(InternalEvent::ChatUpdate { update, .. }) = rx_a.recv().await {
+            assert!(
+                !matches!(update, ChatUpdate::KeyMismatch),
+                "stuck candidate must not produce key mismatch"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn code_pairing_stalled_relay_times_out_to_closed_with_localized_status() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let blackhole = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                if let Ok((stream, _)) = listener.accept().await {
+                    held.push(stream);
+                }
+            }
+        });
+
+        for (lang, chat_id) in [(Lang::Russian, "code-bh-ru"), (Lang::English, "code-bh-en")] {
+            let code = generate_pairing_code().unwrap();
+            let (tx, mut rx) = unbounded_channel();
+            let (_cmd_tx, cmd_rx) = unbounded_channel();
+            let timeouts = NetworkTimeouts {
+                pairing_timeout: Duration::from_millis(450),
+                connect_timeout: Duration::from_millis(300),
+                ..NetworkTimeouts::default()
+            };
+            let task = tokio::spawn(run_chat_task(
+                lang,
+                chat_id.to_string(),
+                Identity::generate().unwrap(),
+                ChatTaskKind::Code {
+                    code,
+                    relay: RelayTarget {
+                        host: "127.0.0.1".into(),
+                        port,
+                    },
+                    net: Net::Local,
+                },
+                cmd_rx,
+                tx,
+                timeouts,
+            ));
+            let mut saw_mismatch = false;
+            let closed_status = loop {
+                let ev = timeout(Duration::from_secs(4), rx.recv())
+                    .await
+                    .expect("stalled relay held pairing past timeout budget")
+                    .expect("channel closed before timeout phase");
+                if let InternalEvent::ChatUpdate { update, .. } = ev {
+                    if matches!(update, ChatUpdate::KeyMismatch) {
+                        saw_mismatch = true;
+                    }
+                    if let ChatUpdate::Phase {
+                        phase: ChatPhase::Closed,
+                        status_text,
+                    } = update
+                    {
+                        break status_text;
+                    }
+                }
+            };
+            assert!(
+                !saw_mismatch,
+                "pairing timeout must not report key mismatch"
+            );
+            assert_eq!(closed_status, lang.tr(Key::StatusPairingTimeout));
+            assert!(
+                timeout(Duration::from_secs(2), task)
+                    .await
+                    .expect("pairing task did not finish after timeout")
+                    .is_ok(),
+                "pairing task must return Ok after localized timeout"
+            );
+        }
+
+        blackhole.abort();
+    }
+
+    #[tokio::test]
+    async fn code_pairing_silent_peer_times_out_during_pake_on_real_relay() {
+        use gt_relay::{RelayConfig, RelayServer};
+
+        let server = RelayServer::bind(
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            RelayConfig::default(),
+        )
+        .await
+        .unwrap();
+        let port = server.local_addr().port();
+        let relay_task = tokio::spawn(server.run());
+
+        // Role A joins the real relay, receives its role frame, sends PAKE and
+        // then blocks waiting for a peer that never joins.
+        let code = generate_pairing_code().unwrap();
+        let (tx, mut rx) = unbounded_channel();
+        let (_cmd_tx, cmd_rx) = unbounded_channel();
+        let timeouts = NetworkTimeouts {
+            pairing_timeout: Duration::from_millis(700),
+            ..NetworkTimeouts::default()
+        };
+        let task = tokio::spawn(run_chat_task(
+            Lang::English,
+            "code-solo-pake".into(),
+            Identity::generate().unwrap(),
+            ChatTaskKind::Code {
+                code,
+                relay: RelayTarget {
+                    host: "127.0.0.1".into(),
+                    port,
+                },
+                net: Net::Local,
+            },
+            cmd_rx,
+            tx,
+            timeouts,
+        ));
+
+        let closed_status = timeout(Duration::from_secs(4), async {
+            loop {
+                if let Some(InternalEvent::ChatUpdate { update, .. }) = rx.recv().await
+                    && let ChatUpdate::Phase {
+                        phase: ChatPhase::Closed,
+                        status_text,
+                    } = update
+                {
+                    break status_text;
+                }
+            }
+        })
+        .await
+        .expect("solo PAKE pairing did not time out");
+        assert_eq!(closed_status, Lang::English.tr(Key::StatusPairingTimeout));
+        assert!(timeout(Duration::from_secs(2), task).await.unwrap().is_ok());
+
+        relay_task.abort();
     }
 }
